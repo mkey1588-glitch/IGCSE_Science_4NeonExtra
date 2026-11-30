@@ -1,4 +1,11 @@
-import { LabControlSpec, LabEngineType } from '../../types/curriculum';
+import * as THREE from 'three';
+import { LabControlSpec, LabEngineType, LabRuntimeContext, LabTelemetry } from '../../types/curriculum';
+import {
+  B6_DEFAULTS,
+  B8_DEFAULTS,
+  evaluateB6Photosynthesis,
+  evaluateB8Potometer,
+} from '../../models/biodomeModels';
 import { ILabSimulation } from './LabBase';
 import { BioCellLab } from './BioCellLab';
 import { BioEcoLab } from './BioEcoLab';
@@ -136,14 +143,26 @@ export function getLabPresetSpec(preset: string): LabPresetSpec {
       };
 
     case 'b6-photosynthesis':
+      return {
+        title: '3D Elodea Photosynthesis Limiting-Factor Bench',
+        apparatus: 'Movable LED grow-lamp, aquatic Elodea shoot, CO₂ injector, thermostat, and real-time 3D rising O₂ bubble counter.',
+        controls: [
+          { id: 'lightIntensity', label: 'LED Light Intensity', unit: '%', min: 5, max: 100, step: 5, defaultValue: B6_DEFAULTS.lightIntensity },
+          { id: 'co2Level', label: 'Dissolved CO₂ Supply', unit: '%', min: 0.01, max: 0.2, step: 0.01, defaultValue: B6_DEFAULTS.co2Level },
+          { id: 'temperature', label: 'Greenhouse Temperature', unit: '°C', min: 10, max: 45, step: 1, defaultValue: B6_DEFAULTS.temperature },
+        ],
+      };
+
     case 'b8-transpiration':
       return {
-        title: preset === 'b6-photosynthesis' ? '3D Elodea Photosynthesis Limiting-Factor Bench' : '3D BioDome Transpiration & Xylem Stream Bench',
-        apparatus: 'Movable LED grow-lamp, aquatic plant shoot, CO₂ injector, thermostat, and real-time 3D rising O₂ bubble counter.',
+        title: '3D Bubble Potometer — Transpiration & Water Uptake',
+        apparatus:
+          'Leafy tomato shoot sealed underwater into a 1.0 mm² graduated capillary bubble potometer with airflow fan and humidity chamber. Measured water uptake (mm³/min) closely estimates transpiration.',
         controls: [
-          { id: 'lightIntensity', label: 'LED Light Intensity', unit: '%', min: 5, max: 100, step: 5, defaultValue: 30 },
-          { id: 'co2Level', label: 'Dissolved CO₂ Supply', unit: '%', min: 0.01, max: 0.2, step: 0.01, defaultValue: 0.03 },
-          { id: 'temperature', label: 'Greenhouse Temperature', unit: '°C', min: 10, max: 45, step: 1, defaultValue: 18 },
+          { id: 'airflow', label: 'Fan Airflow Speed', unit: 'm/s', min: 0, max: 4.0, step: 0.5, defaultValue: B8_DEFAULTS.airflow },
+          { id: 'humidity', label: 'Relative Humidity', unit: '%', min: 20, max: 90, step: 5, defaultValue: B8_DEFAULTS.humidity },
+          { id: 'temperature', label: 'BioDome Temperature', unit: '°C', min: 15, max: 35, step: 1, defaultValue: B8_DEFAULTS.temperature },
+          { id: 'leafArea', label: 'Shoot Leaf Surface Area', unit: 'cm²', min: 50, max: 150, step: 10, defaultValue: B8_DEFAULTS.leafArea },
         ],
       };
 
@@ -595,3 +614,26 @@ export function getLabPresetSpec(preset: string): LabPresetSpec {
       };
   }
 }
+
+/**
+ * Pure non-WebGL evaluator sharing the exact same scientific equations and evidence rules as the 3D labs.
+ * Used automatically whenever WebGL cannot initialise (accessibility / low-spec classroom devices / headless tests).
+ */
+export function evaluateLabTelemetryNoWebGL(
+  engine: LabEngineType,
+  preset: string,
+  params: Record<string, number>,
+  context: LabRuntimeContext = {}
+): LabTelemetry {
+  if (preset === 'b6-photosynthesis') {
+    return evaluateB6Photosynthesis(params).telemetry;
+  }
+  if (preset === 'b8-transpiration') {
+    return evaluateB8Potometer(params, context.b8Readings ?? []).telemetry;
+  }
+  const sim = createLabSimulation(engine);
+  const scene = new THREE.Scene();
+  sim.build(scene, preset);
+  return sim.update(0.016, 1.0, params, preset, context);
+}
+

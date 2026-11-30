@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Discipline, LabTelemetry } from '../../types/curriculum';
+import { Discipline, LabRuntimeContext, LabTelemetry } from '../../types/curriculum';
 import { createLabGridTexture } from '../textures';
 
 export interface ILabSimulation {
@@ -9,7 +9,8 @@ export interface ILabSimulation {
     dt: number,
     elapsed: number,
     params: Record<string, number>,
-    mode: string
+    mode: string,
+    context?: LabRuntimeContext
   ): LabTelemetry;
 }
 
@@ -23,12 +24,13 @@ export class LabViewportEngine {
   private sim: ILabSimulation;
   private mode: string;
   private params: Record<string, number>;
+  private runtimeContext: LabRuntimeContext;
   private onTelemetry: (t: LabTelemetry) => void;
 
   private rafId = 0;
   private clock = new THREE.Clock();
   private elapsed = 0;
-  private lastTelemetryPush = 0;
+  private lastTelemetryPush = -1;
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(
@@ -37,12 +39,14 @@ export class LabViewportEngine {
     mode: string,
     discipline: Discipline,
     initialParams: Record<string, number>,
-    onTelemetry: (t: LabTelemetry) => void
+    onTelemetry: (t: LabTelemetry) => void,
+    initialContext: LabRuntimeContext = {}
   ) {
     this.container = container;
     this.sim = sim;
     this.mode = mode;
     this.params = { ...initialParams };
+    this.runtimeContext = { ...initialContext };
     this.onTelemetry = onTelemetry;
 
     const w = container.clientWidth || 720;
@@ -130,6 +134,12 @@ export class LabViewportEngine {
 
   public setParams(next: Record<string, number>) {
     this.params = { ...next };
+    this.lastTelemetryPush = -1; // push immediately on next frame
+  }
+
+  public setContext(next: LabRuntimeContext) {
+    this.runtimeContext = { ...next };
+    this.lastTelemetryPush = -1; // push immediately on next frame
   }
 
   private onResize = () => {
@@ -146,8 +156,14 @@ export class LabViewportEngine {
     this.elapsed += dt;
     this.controls.update();
 
-    const telemetry = this.sim.update(dt, this.elapsed, this.params, this.mode);
-    if (this.elapsed - this.lastTelemetryPush > 0.09) {
+    const telemetry = this.sim.update(
+      dt,
+      this.elapsed,
+      this.params,
+      this.mode,
+      this.runtimeContext
+    );
+    if (this.lastTelemetryPush < 0 || this.elapsed - this.lastTelemetryPush > 0.09) {
       this.lastTelemetryPush = this.elapsed;
       this.onTelemetry(telemetry);
     }

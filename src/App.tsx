@@ -10,16 +10,24 @@ import { QuestsModal } from './components/QuestsModal';
 import { CodexModal } from './components/CodexModal';
 
 const GameShell: React.FC = () => {
-  const { progress, viewMode, setViewMode, setSelectedDistrictId } = useGame();
+  const { progress, viewMode, setViewMode, closeLab, setSelectedDistrictId } = useGame();
 
-  // Global game shortcuts (Escape returns to island, M = Nexus, Q = Quests, C = Codex)
+  // Global keyboard shortcuts (Escape closes Lab back to its originating view, M = Nexus, Q = Quests, C = Codex)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!progress.started) return;
-      if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (e.key === 'Escape') {
+          target?.blur();
+        }
+        return;
+      }
       const k = e.key.toLowerCase();
       if (k === 'escape') {
-        if (viewMode !== 'island') setViewMode('island');
+        if (viewMode === 'lab') closeLab();
+        else if (viewMode !== 'island') setViewMode('island');
         else setSelectedDistrictId(null);
       } else if (k === 'm') {
         setViewMode(viewMode === 'nexus' ? 'island' : 'nexus');
@@ -31,7 +39,7 @@ const GameShell: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [progress.started, viewMode, setViewMode, setSelectedDistrictId]);
+  }, [progress.started, viewMode, setViewMode, closeLab, setSelectedDistrictId]);
 
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-slate-950">

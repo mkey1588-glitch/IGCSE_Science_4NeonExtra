@@ -22,6 +22,35 @@ export type LabEngineType =
   | 'phys-electric'
   | 'phys-cosmic';
 
+export type B8FactorKey = 'airflow' | 'humidity' | 'temperature' | 'leafArea';
+
+export interface B8PotometerReading {
+  id: string;
+  label: string;
+  airflowMs: number;
+  humidityPct: number;
+  temperatureC: number;
+  leafAreaCm2: number;
+  uptakeRateMm3PerMin: number;
+  bubbleTravel5MinMm: number;
+  recordedAt: string;
+}
+
+export interface B8EvidenceRecord {
+  kind: 'b8-potometer-v1';
+  variedFactor: B8FactorKey;
+  baseline: B8PotometerReading;
+  comparison: B8PotometerReading;
+  deltaRateMm3PerMin: number;
+  direction: 'increased' | 'decreased';
+  controlledSummary: string;
+  verifiedAt: string;
+}
+
+export interface LabRuntimeContext {
+  b8Readings?: B8PotometerReading[];
+}
+
 export interface LearningObjective {
   code: string;
   tier: 'Core' | 'Extended';
@@ -128,9 +157,11 @@ export interface LabTelemetry {
   chartXLabel: string;
   chartYLabel: string;
   chartSeries: { label: string; color: string; points: [number, number][] }[];
+  chartHighlightPoints?: { x: number; y: number; label: string; color: string }[];
   statusNote: string;
   goalMet: boolean;
   goalProgressText: string;
+  evidenceRecord?: B8EvidenceRecord | null;
 }
 
 export interface LabPresetConfig {
@@ -149,13 +180,26 @@ export interface LabPresetConfig {
 
 export type GameViewMode = 'island' | 'lab' | 'nexus' | 'quests' | 'codex';
 
+export type TopicEvidenceStatus = 'incomplete' | 'historical-v1' | 'verified';
+
+export interface SaveStatus {
+  state: 'saved' | 'error';
+  pendingCount: number;
+  message: string | null;
+  lastSavedAt: string | null;
+}
+
 export interface PlayerProgress {
   started: boolean;
   xp: number;
   completedLabTopicIds: string[];
+  verifiedLabTopicIds: string[];
+  historicalUnverifiedLabIds: string[];
+  evidenceByTopic: Record<string, B8EvidenceRecord>;
   masteredTopicIds: string[];
   forgedSynergyIds: string[];
   completedQuestIds: string[];
+  legacyCompletedQuestIds: string[];
   activeQuestId: string;
   visitedDistrictIds: DistrictId[];
   soundEnabled: boolean;

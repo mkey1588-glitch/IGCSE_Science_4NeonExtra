@@ -31,10 +31,11 @@ export const QUESTS: Quest[] = [
       },
       {
         id: 'q1-s3',
-        title: 'Stabilize Transpiration Stream',
+        title: 'Measure Transpiration With Bubble Potometer',
         topicId: 'B8',
-        narrative: 'Calibrate BioDome humidity and airflow in the 3D potometer so water moves steadily up xylem without wilting leaves.',
-        actionLabel: 'Launch 3D Transpiration Lab',
+        narrative:
+          'Record a baseline water uptake rate (mm³/min) in the Bubble Potometer, then vary airflow or relative humidity with all other controls held constant to verify a fair-test transpiration comparison.',
+        actionLabel: 'Launch 3D Potometer Lab',
       },
     ],
   },

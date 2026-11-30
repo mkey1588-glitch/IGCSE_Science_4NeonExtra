@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, FlaskConical, Link2, Network, Sparkles, X } from 'lucide-react';
 import { NexusGraph3DEngine } from '../engine/NexusGraph3D';
-import { DISCIPLINE_META, TOPIC_MAP } from '../data/curriculum';
+import { isWebGLAvailable } from '../engine/webglSupport';
+import { ALL_TOPICS, DISCIPLINE_META, TOPIC_MAP } from '../data/curriculum';
 import { SYNERGY_BRIDGES } from '../data/synergies';
 import { useGame } from '../state/gameStore';
 import { soundEngine } from '../audio/soundEngine';
@@ -18,8 +19,10 @@ export const NexusModal: React.FC = () => {
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<NexusGraph3DEngine | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  const [selectedTopicId, setSelectedTopicId] = useState<string>(focusedSynergyTopicId || 'B3');
+  const [webglReady, setWebglReady] = useState<boolean>(() => isWebGLAvailable());
+  const [selectedTopicId, setSelectedTopicId] = useState<string>(focusedSynergyTopicId || 'B8');
   const [hoveredTopicId, setHoveredTopicId] = useState<string | null>(null);
   const [activeSynergyId, setActiveSynergyId] = useState<string | null>(null);
   const [choiceIdx, setChoiceIdx] = useState<number | null>(null);
@@ -30,35 +33,48 @@ export const NexusModal: React.FC = () => {
   }, [focusedSynergyTopicId]);
 
   useEffect(() => {
-    if (viewMode !== 'nexus' || !hostRef.current) return;
-    const engine = new NexusGraph3DEngine(hostRef.current, {
-      onSelectTopic: (id) => {
-        soundEngine.playClick();
-        setSelectedTopicId(id);
-        setActiveSynergyId(null);
-        setSubmitted(false);
-        setChoiceIdx(null);
-      },
-      onHoverTopic: (id) => setHoveredTopicId(id),
-    });
-    engineRef.current = engine;
-    return () => {
-      engine.dispose();
+    if (viewMode !== 'nexus') return;
+    requestAnimationFrame(() => closeBtnRef.current?.focus());
+
+    if (!isWebGLAvailable() || !hostRef.current) {
+      setWebglReady(false);
+      return;
+    }
+
+    try {
+      const engine = new NexusGraph3DEngine(hostRef.current, {
+        onSelectTopic: (id) => {
+          soundEngine.playClick();
+          setSelectedTopicId(id);
+          setActiveSynergyId(null);
+          setSubmitted(false);
+          setChoiceIdx(null);
+        },
+        onHoverTopic: (id) => setHoveredTopicId(id),
+      });
+      engineRef.current = engine;
+      setWebglReady(true);
+      return () => {
+        engine.dispose();
+        engineRef.current = null;
+      };
+    } catch {
+      setWebglReady(false);
       engineRef.current = null;
-    };
+    }
   }, [viewMode]);
 
   useEffect(() => {
     if (!engineRef.current) return;
     engineRef.current.syncState(
       progress.masteredTopicIds,
-      progress.completedLabTopicIds,
+      progress.verifiedLabTopicIds,
       progress.forgedSynergyIds,
       selectedTopicId
     );
   }, [
     progress.masteredTopicIds,
-    progress.completedLabTopicIds,
+    progress.verifiedLabTopicIds,
     progress.forgedSynergyIds,
     selectedTopicId,
     viewMode,
@@ -90,42 +106,73 @@ export const NexusModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-3 pt-20">
-      <div className="glass-panel w-full max-w-[1440px] h-[calc(100vh-96px)] rounded-3xl overflow-hidden flex flex-col lg:flex-row">
-        {/* LEFT: Interactive 3D Concept Constellation */}
-        <div className="flex-1 relative min-h-[320px] bg-slate-950 border-b lg:border-b-0 lg:border-r border-slate-800">
-          <div ref={hostRef} className="absolute inset-0" />
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="nexus-modal-title"
+      className="fixed inset-0 z-40 bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-0 sm:p-3 sm:pt-20"
+    >
+      <div className="glass-panel w-full max-w-[1440px] h-full sm:h-[calc(100vh-96px)] sm:rounded-3xl overflow-y-auto lg:overflow-hidden flex flex-col lg:flex-row">
+        {/* LEFT: Interactive 3D Concept Constellation OR Accessible 2D Node Grid */}
+        <div className="h-[280px] sm:h-[340px] lg:h-auto lg:flex-1 relative bg-slate-950 border-b lg:border-b-0 lg:border-r border-slate-800 shrink-0">
+          {webglReady ? (
+            <div ref={hostRef} className="absolute inset-0" />
+          ) : (
+            <div className="absolute inset-0 overflow-y-auto p-4 pt-24">
+              <div className="flex flex-wrap gap-1.5">
+                {ALL_TOPICS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedTopicId(t.id);
+                      setActiveSynergyId(null);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-xs font-mono border cursor-pointer ${
+                      selectedTopicId === t.id
+                        ? 'bg-violet-500/30 border-violet-300 text-white'
+                        : DISCIPLINE_META[t.discipline].badgeClass
+                    }`}
+                  >
+                    {t.id} · {t.shortTitle}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Header Pill */}
-          <div className="absolute top-4 left-4 right-4 flex items-center justify-between pointer-events-none">
-            <div className="glass-card rounded-2xl px-4 py-2.5 pointer-events-auto">
-              <div className="flex items-center gap-2 text-xs font-mono text-violet-300">
-                <Network className="w-4 h-4" />
-                3D CONCEPT SYNERGY NEXUS • {progress.forgedSynergyIds.length} / {SYNERGY_BRIDGES.length} FORGED
-              </div>
-              <div className="flex items-center gap-4 mt-1 text-[11px]">
-                <span className="flex items-center gap-1.5 text-emerald-400">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" /> Biology (0610)
+          <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">
+            <div className="glass-card rounded-2xl px-3.5 py-2 pointer-events-auto">
+              <h2 id="nexus-modal-title" className="flex items-center gap-2 text-xs font-mono text-violet-300">
+                <Network className="w-4 h-4 shrink-0" aria-hidden="true" />
+                3D SYNERGY NEXUS • {progress.forgedSynergyIds.length} / {SYNERGY_BRIDGES.length} FORGED
+              </h2>
+              <div className="flex items-center gap-3 mt-1 text-[10px] sm:text-[11px]">
+                <span className="flex items-center gap-1 text-emerald-400">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400" /> Biology
                 </span>
-                <span className="flex items-center gap-1.5 text-amber-400">
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400" /> Chemistry (0620)
+                <span className="flex items-center gap-1 text-amber-400">
+                  <span className="w-2 h-2 rounded-full bg-amber-400" /> Chemistry
                 </span>
-                <span className="flex items-center gap-1.5 text-cyan-400">
-                  <span className="w-2.5 h-2.5 rounded-full bg-cyan-400" /> Physics (0625)
+                <span className="flex items-center gap-1 text-cyan-400">
+                  <span className="w-2 h-2 rounded-full bg-cyan-400" /> Physics
                 </span>
               </div>
             </div>
 
             <button
+              ref={closeBtnRef}
+              type="button"
               onClick={() => setViewMode('island')}
-              className="pointer-events-auto p-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 cursor-pointer"
               aria-label="Close Synergy Nexus"
+              className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4 h-4" aria-hidden="true" />
+              <span>Close</span>
             </button>
           </div>
 
-          {/* Hover Tooltip */}
           {hoveredTopic && (
             <div className="absolute bottom-4 left-4 glass-card rounded-2xl px-4 py-2.5 pointer-events-none max-w-sm">
               <div className="text-[10px] font-mono text-cyan-300">
@@ -138,32 +185,33 @@ export const NexusModal: React.FC = () => {
         </div>
 
         {/* RIGHT: Concept Inspector & Interactive Synergy Bridge Forge */}
-        <div className="w-full lg:w-[460px] flex flex-col bg-slate-900/60 overflow-hidden">
+        <div className="w-full lg:w-[460px] flex flex-col bg-slate-900/60 lg:overflow-hidden shrink-0">
           {selectedTopic && (
-            <div className="p-5 border-b border-slate-800">
+            <div className="p-4 sm:p-5 border-b border-slate-800">
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <span className={`px-2 py-0.5 rounded-md text-[11px] font-mono ${DISCIPLINE_META[selectedTopic.discipline].badgeClass}`}>
                   {selectedTopic.id} • {selectedTopic.syllabusCode}
                 </span>
                 <button
-                  onClick={() => openLabForTopic(selectedTopic.id)}
+                  type="button"
+                  onClick={() => openLabForTopic(selectedTopic.id, 'nexus')}
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/35 text-emerald-200 text-xs font-semibold cursor-pointer"
                 >
-                  <FlaskConical className="w-3.5 h-3.5" /> Open 3D Lab
+                  <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" /> Open {selectedTopic.id} Lab
                 </button>
               </div>
-              <h2 className="text-lg font-bold text-white">{selectedTopic.title}</h2>
+              <h3 className="text-base sm:text-lg font-bold text-white">{selectedTopic.title}</h3>
               <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                 {selectedTopic.realLifeScenario.everydayExample}
               </p>
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <div className="lg:flex-1 lg:overflow-y-auto p-4 sm:p-5 space-y-4">
             {activeSynergy ? (
-              /* Interactive Synergy Forging Mini-Game */
               <div className="space-y-4">
                 <button
+                  type="button"
                   onClick={() => {
                     setActiveSynergyId(null);
                     setSubmitted(false);
@@ -176,10 +224,10 @@ export const NexusModal: React.FC = () => {
 
                 <div className="glass-card rounded-2xl p-4 space-y-2 border border-violet-400/30">
                   <div className="flex items-center gap-2 text-[11px] font-mono text-violet-300">
-                    <Link2 className="w-4 h-4" />
+                    <Link2 className="w-4 h-4" aria-hidden="true" />
                     {activeSynergy.fromTopicId} ↔ {activeSynergy.toTopicId} • +{activeSynergy.xpReward} XP
                   </div>
-                  <h3 className="text-base font-bold text-white">{activeSynergy.title}</h3>
+                  <h4 className="text-base font-bold text-white">{activeSynergy.title}</h4>
                   <p className="text-xs text-slate-300 italic leading-relaxed">
                     “{activeSynergy.realWorldLink}”
                   </p>
@@ -203,7 +251,9 @@ export const NexusModal: React.FC = () => {
                       return (
                         <button
                           key={idx}
+                          type="button"
                           disabled={submitted}
+                          aria-pressed={chosen}
                           onClick={() => {
                             soundEngine.playClick();
                             setChoiceIdx(idx);
@@ -220,6 +270,7 @@ export const NexusModal: React.FC = () => {
 
                 {!submitted ? (
                   <button
+                    type="button"
                     disabled={choiceIdx === null}
                     onClick={handleForgeSubmit}
                     className="w-full py-3 rounded-2xl bg-gradient-to-r from-violet-500 to-cyan-500 disabled:opacity-40 text-slate-950 font-bold text-xs cursor-pointer"
@@ -228,6 +279,7 @@ export const NexusModal: React.FC = () => {
                   </button>
                 ) : (
                   <div
+                    role="status"
                     className={`rounded-2xl p-4 border text-xs leading-relaxed ${
                       choiceIdx === activeSynergy.correctIndex
                         ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-100'
@@ -242,6 +294,7 @@ export const NexusModal: React.FC = () => {
                     <p>{activeSynergy.explanation}</p>
                     {choiceIdx !== activeSynergy.correctIndex && (
                       <button
+                        type="button"
                         onClick={() => {
                           setSubmitted(false);
                           setChoiceIdx(null);
@@ -255,12 +308,11 @@ export const NexusModal: React.FC = () => {
                 )}
               </div>
             ) : (
-              /* List of Synergy Bridges connected to selected concept */
               <>
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-mono uppercase tracking-wider text-violet-300 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" /> Cross-Discipline Bridges
-                  </h3>
+                  <h4 className="text-xs font-mono uppercase tracking-wider text-violet-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" aria-hidden="true" /> Cross-Discipline Bridges
+                  </h4>
                   <span className="text-[11px] font-mono text-slate-400">
                     Click any link to forge
                   </span>
@@ -274,6 +326,7 @@ export const NexusModal: React.FC = () => {
                     return (
                       <button
                         key={syn.id}
+                        type="button"
                         onClick={() => {
                           soundEngine.playClick();
                           setActiveSynergyId(syn.id);
@@ -294,7 +347,7 @@ export const NexusModal: React.FC = () => {
                           </div>
                           {forged ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> FORGED
+                              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> FORGED
                             </span>
                           ) : (
                             <span className="text-[10px] font-mono text-violet-300">+{syn.xpReward} XP</span>
@@ -307,7 +360,6 @@ export const NexusModal: React.FC = () => {
                   })}
                 </div>
 
-                {/* Browse ALL 28 Synergy Bridges Quick Picker */}
                 <div className="pt-3 border-t border-slate-800">
                   <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2">
                     ALL {SYNERGY_BRIDGES.length} SYNERGY BRIDGES
@@ -318,6 +370,7 @@ export const NexusModal: React.FC = () => {
                       return (
                         <button
                           key={syn.id}
+                          type="button"
                           onClick={() => {
                             soundEngine.playClick();
                             setSelectedTopicId(syn.fromTopicId);
