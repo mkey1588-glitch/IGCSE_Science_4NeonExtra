@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, Compass, FlaskConical, Network, Sparkles, UserCheck, X } from 'lucide-react';
+import { CheckCircle2, Clock, Compass, FlaskConical, Network, Sparkles, UserCheck, X } from 'lucide-react';
 import { DISTRICT_MAP } from '../data/districts';
 import { DISCIPLINE_META, getTopicsByDistrict } from '../data/curriculum';
 import { QUESTS } from '../data/quests';
@@ -10,6 +10,7 @@ export const DistrictDrawer: React.FC = () => {
     selectedDistrictId,
     setSelectedDistrictId,
     progress,
+    getTopicStatus,
     isDistrictResolved,
     openLabForTopic,
     openNexusForTopic,
@@ -25,15 +26,20 @@ export const DistrictDrawer: React.FC = () => {
   const resolved = isDistrictResolved(selectedDistrictId);
 
   return (
-    <aside className="fixed top-20 right-3 bottom-24 w-[380px] max-w-[calc(100vw-24px)] z-20 glass-panel rounded-3xl flex flex-col overflow-hidden">
+    <aside
+      role="dialog"
+      aria-label={`${district.name} details`}
+      className="fixed top-24 sm:top-20 right-2 left-2 sm:left-auto sm:right-3 bottom-24 sm:w-[380px] z-20 glass-panel rounded-3xl flex flex-col overflow-hidden"
+    >
       {/* Header */}
       <div className="p-5 border-b border-slate-800/80 relative">
         <button
+          type="button"
           onClick={() => setSelectedDistrictId(null)}
-          className="absolute top-4 right-4 p-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 cursor-pointer"
+          className="absolute top-4 right-4 p-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 cursor-pointer"
           aria-label="Close district panel"
         >
-          <X className="w-4 h-4" />
+          <X className="w-4 h-4" aria-hidden="true" />
         </button>
 
         <div className="flex items-center gap-2 mb-2">
@@ -60,11 +66,11 @@ export const DistrictDrawer: React.FC = () => {
           <div className="font-mono text-[10px] uppercase tracking-wider mb-0.5 flex items-center gap-1.5">
             {resolved ? (
               <>
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> DISTRICT STABILIZED
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> DISTRICT STABILIZED
               </>
             ) : (
               <>
-                <Sparkles className="w-3.5 h-3.5 text-amber-400" /> ACTIVE REAL-LIFE SCENARIO
+                <Sparkles className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" /> ACTIVE REAL-LIFE SCENARIO
               </>
             )}
           </div>
@@ -77,7 +83,7 @@ export const DistrictDrawer: React.FC = () => {
         {/* NPC Guide & Real-World Anchor */}
         <div className="glass-card rounded-2xl p-3.5 space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-cyan-300">
-            <UserCheck className="w-4 h-4" />
+            <UserCheck className="w-4 h-4" aria-hidden="true" />
             {district.npcName} — <span className="text-slate-400 font-normal">{district.npcRole}</span>
           </div>
           <p className="text-xs text-slate-300 leading-relaxed">{district.description}</p>
@@ -89,7 +95,7 @@ export const DistrictDrawer: React.FC = () => {
         {/* Local Quests */}
         <div>
           <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
-            <Compass className="w-3.5 h-3.5 text-cyan-400" /> District Quests ({localQuests.length})
+            <Compass className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" /> District Quests ({localQuests.length})
           </h3>
           <div className="space-y-2">
             {localQuests.map((q) => {
@@ -112,6 +118,7 @@ export const DistrictDrawer: React.FC = () => {
                       </span>
                     ) : (
                       <button
+                        type="button"
                         onClick={() => setActiveQuest(q.id)}
                         className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 cursor-pointer shrink-0"
                       >
@@ -126,15 +133,15 @@ export const DistrictDrawer: React.FC = () => {
           </div>
         </div>
 
-        {/* 3D Virtual Lab Experiments in this District */}
+        {/* Lab Experiments in this District */}
         <div>
           <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
-            <FlaskConical className="w-3.5 h-3.5 text-emerald-400" /> 3D Lab Experiments ({topics.length} Units)
+            <FlaskConical className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /> Virtual Lab Experiments ({topics.length} Units)
           </h3>
           <div className="space-y-2">
             {topics.map((t) => {
               const meta = DISCIPLINE_META[t.discipline];
-              const labDone = progress.completedLabTopicIds.includes(t.id);
+              const status = getTopicStatus(t.id);
               const mastered = progress.masteredTopicIds.includes(t.id);
               return (
                 <div
@@ -148,25 +155,39 @@ export const DistrictDrawer: React.FC = () => {
                       </span>
                       <span className="text-xs font-semibold text-white">{t.shortTitle}</span>
                     </div>
-                    {labDone && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                    {status === 'verified' && (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-label="Verified" />
+                    )}
+                    {status === 'historical-v1' && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300">
+                        <Clock className="w-3 h-3" aria-hidden="true" /> v1 Credit
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] text-slate-400 line-clamp-2 mb-2.5">
                     {t.realLifeScenario.everydayExample}
                   </p>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => openLabForTopic(t.id)}
+                      type="button"
+                      onClick={() => openLabForTopic(t.id, 'island')}
+                      aria-label={`Launch ${t.id} ${t.shortTitle} Experiment`}
                       className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-xl bg-gradient-to-r from-emerald-500/20 to-cyan-500/20 hover:from-emerald-500/35 hover:to-cyan-500/35 border border-cyan-400/30 text-cyan-200 text-xs font-semibold cursor-pointer transition-all"
                     >
-                      <FlaskConical className="w-3.5 h-3.5" />
-                      {labDone ? 'Re-Run 3D Lab' : 'Launch 3D Experiment'}
+                      <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                      {status === 'verified'
+                        ? `Re-Run ${t.id} Lab`
+                        : status === 'historical-v1'
+                          ? `Verify ${t.id} Lab`
+                          : `Launch ${t.id} Lab`}
                     </button>
                     <button
+                      type="button"
                       onClick={() => openNexusForTopic(t.id)}
                       className="p-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/30 border border-violet-400/30 text-violet-300 cursor-pointer"
-                      title="Inspect Concept Interconnections in 3D Nexus"
+                      aria-label={`Inspect ${t.id} interconnections in Synergy Nexus`}
                     >
-                      <Network className="w-3.5 h-3.5" />
+                      <Network className="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
                   </div>
                   {mastered && (

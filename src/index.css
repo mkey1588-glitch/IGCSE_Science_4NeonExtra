@@ -23,21 +23,30 @@
   .font-mono {
     font-family: var(--font-mono);
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+  }
 }
 
 /* AAA Sci-Fi Eco-Research Glassmorphism & Micro-animations */
 .glass-panel {
-  background: linear-gradient(145deg, rgba(15, 23, 42, 0.84), rgba(6, 12, 26, 0.92));
+  background: linear-gradient(145deg, rgba(15, 23, 42, 0.88), rgba(6, 12, 26, 0.94));
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
-  border: 1px solid rgba(148, 163, 184, 0.16);
+  border: 1px solid rgba(148, 163, 184, 0.18);
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .glass-card {
-  background: rgba(15, 23, 42, 0.7);
+  background: rgba(15, 23, 42, 0.74);
   backdrop-filter: blur(12px);
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.16);
 }
 
 .bio-glow {
@@ -71,21 +80,25 @@
   background: rgba(148, 163, 184, 0.7);
 }
 
-/* Custom tactile range sliders */
+/* Custom tactile range sliders with accessible hit area and visible focus ring */
 input[type='range'].lab-slider {
   -webkit-appearance: none;
   appearance: none;
-  height: 6px;
+  height: 8px;
   border-radius: 9999px;
-  background: rgba(51, 65, 85, 0.85);
-  outline: none;
+  background: rgba(51, 65, 85, 0.9);
+}
+
+input[type='range'].lab-slider:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 4px;
 }
 
 input[type='range'].lab-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   border-radius: 9999px;
   background: linear-gradient(135deg, #38bdf8, #34d399);
   border: 2px solid #0f172a;
@@ -95,7 +108,7 @@ input[type='range'].lab-slider::-webkit-slider-thumb {
 }
 
 input[type='range'].lab-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.18);
+  transform: scale(1.15);
 }
 
 @keyframes pulse-ring {

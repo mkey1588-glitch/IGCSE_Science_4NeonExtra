@@ -1,24 +1,24 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import { DistrictId, GameViewMode, PlayerProgress } from '../types/curriculum';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  B8EvidenceRecord,
+  DistrictId,
+  GameViewMode,
+  PlayerProgress,
+  SaveStatus,
+  TopicEvidenceStatus,
+} from '../types/curriculum';
 import { ALL_TOPICS } from '../data/curriculum';
-import { QUESTS } from '../data/quests';
+import { QUESTS, QUEST_MAP } from '../data/quests';
 import { SYNERGY_BRIDGES } from '../data/synergies';
 import { soundEngine } from '../audio/soundEngine';
-
-const STORAGE_KEY = 'solara-isle-igcse-v1';
-
-const DEFAULT_PROGRESS: PlayerProgress = {
-  started: false,
-  xp: 0,
-  completedLabTopicIds: [],
-  masteredTopicIds: [],
-  forgedSynergyIds: [],
-  completedQuestIds: [],
-  activeQuestId: 'q1',
-  visitedDistrictIds: ['biodome'],
-  soundEnabled: true,
-  showExtendedOnly: false,
-};
+import {
+  ProgressStoreController,
+  STORAGE_KEY_V1,
+  STORAGE_KEY_V2,
+  StoredProgressV2,
+  getTopicEvidenceStatus,
+  projectToPlayerProgress,
+} from './progressStore';
 
 export interface ToastNotification {
   id: number;
@@ -29,10 +29,13 @@ export interface ToastNotification {
 
 interface GameContextValue {
   progress: PlayerProgress;
+  saveStatus: SaveStatus;
+  retrySave: () => boolean;
+  getTopicStatus: (topicId: string) => TopicEvidenceStatus;
   viewMode: GameViewMode;
   setViewMode: (mode: GameViewMode) => void;
   activeLabTopicId: string | null;
-  openLabForTopic: (topicId: string) => void;
+  openLabForTopic: (topicId: string, returnView?: GameViewMode) => void;
   closeLab: () => void;
   selectedDistrictId: DistrictId | null;
   setSelectedDistrictId: (id: DistrictId | null) => void;
@@ -43,38 +46,57 @@ interface GameContextValue {
   openNexusForTopic: (topicId?: string) => void;
   startGame: () => void;
   setActiveQuest: (questId: string) => void;
-  completeLabExperiment: (topicId: string) => void;
+  completeLabExperiment: (topicId: string, evidence?: B8EvidenceRecord) => {
+    ok: boolean;
+    xpAdded: number;
+    verifiedLegacyUpgrade: boolean;
+    rejectedReason?: string;
+  };
   masterTopic: (topicId: string) => void;
   forgeSynergy: (synergyId: string, xpReward: number) => void;
   visitDistrict: (districtId: DistrictId) => void;
   toggleSound: () => void;
   resetProgress: () => void;
-  islandSustainability: number; // 0..100
+  islandSustainability: number;
   isDistrictResolved: (districtId: DistrictId) => boolean;
   toasts: ToastNotification[];
+  lastSaveAnnouncement: string;
+  lastClosedLabTopicId: string | null;
 }
 
 const GameContext = createContext<GameContextValue | null>(null);
 
-function loadSavedProgress(): PlayerProgress {
+function getBrowserStorage(): Storage | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_PROGRESS;
-    const parsed = JSON.parse(raw) as Partial<PlayerProgress>;
-    return { ...DEFAULT_PROGRESS, ...parsed };
+    return typeof window !== 'undefined' ? window.localStorage : null;
   } catch {
-    return DEFAULT_PROGRESS;
+    return null;
   }
 }
 
 export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [progress, setProgress] = useState<PlayerProgress>(loadSavedProgress);
+  const controllerRef = useRef<ProgressStoreController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new ProgressStoreController(getBrowserStorage());
+  }
+
+  const [storedV2, setStoredV2] = useState<StoredProgressV2>(() => controllerRef.current!.getState());
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>(() => controllerRef.current!.getSaveStatus());
   const [viewMode, setViewModeState] = useState<GameViewMode>('island');
   const [activeLabTopicId, setActiveLabTopicId] = useState<string | null>(null);
+  const [labReturnView, setLabReturnView] = useState<GameViewMode>('island');
+  const [lastClosedLabTopicId, setLastClosedLabTopicId] = useState<string | null>(null);
   const [selectedDistrictId, setSelectedDistrictId] = useState<DistrictId | null>(null);
   const [warpTargetDistrictId, setWarpTargetDistrictId] = useState<DistrictId | null>(null);
   const [focusedSynergyTopicId, setFocusedSynergyTopicId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
+  const [lastSaveAnnouncement, setLastSaveAnnouncement] = useState<string>('');
+
+  const progress = useMemo(() => projectToPlayerProgress(storedV2), [storedV2]);
+
+  useEffect(() => {
+    soundEngine.setEnabled(progress.soundEnabled);
+  }, [progress.soundEnabled]);
 
   const pushToast = useCallback(
     (title: string, subtitle: string, accent: ToastNotification['accent'] = 'cyan') => {
@@ -87,55 +109,57 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
+  // Sync live updates across same-origin tabs via StorageEvent
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
-    } catch {
-      // ignore storage quota
-    }
-    soundEngine.setEnabled(progress.soundEnabled);
-  }, [progress]);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEY_V2 || e.key === STORAGE_KEY_V1 || e.key === null) {
+        const synced = controllerRef.current!.syncFromStorage();
+        setStoredV2(synced);
+        setSaveStatus(controllerRef.current!.getSaveStatus());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
-  // Auto-evaluate completed quests whenever labs/masteries update
-  useEffect(() => {
-    const newlyCompleted: string[] = [];
-    for (const quest of QUESTS) {
-      if (progress.completedQuestIds.includes(quest.id)) continue;
-      const allStagesDone = quest.stages.every(
-        (s) =>
-          progress.completedLabTopicIds.includes(s.topicId) ||
-          progress.masteredTopicIds.includes(s.topicId)
-      );
-      if (allStagesDone) {
-        newlyCompleted.push(quest.id);
+  const announceNewlyCompletedQuests = useCallback(
+    (addedEventIds: string[]) => {
+      for (const id of addedEventIds) {
+        if (id.startsWith('quest:')) {
+          const qid = id.slice('quest:'.length);
+          const q = QUEST_MAP[qid];
+          if (q) {
+            soundEngine.playSynergyForge();
+            pushToast(
+              `Crisis Resolved: ${q.title}`,
+              `+${q.xpReward} XP • Solara Isle Sustainability Rising!`,
+              'emerald'
+            );
+          }
+        }
       }
+    },
+    [pushToast]
+  );
+
+  const retrySave = useCallback(() => {
+    const res = controllerRef.current!.retrySave();
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
+    if (res.ok) {
+      soundEngine.playSuccess();
+      const msg =
+        res.flushedCount > 0
+          ? `Saved ${res.flushedCount} pending update${res.flushedCount === 1 ? '' : 's'} to browser storage.`
+          : 'Progress saved to browser storage.';
+      setLastSaveAnnouncement(msg);
+      pushToast('Progress Saved', msg, 'emerald');
+    } else {
+      soundEngine.playError();
+      setLastSaveAnnouncement(res.saveStatus.message ?? 'Save retry failed.');
     }
-    if (newlyCompleted.length > 0) {
-      const bonusXp = newlyCompleted.reduce((acc, qid) => {
-        const q = QUESTS.find((x) => x.id === qid);
-        return acc + (q ? q.xpReward : 0);
-      }, 0);
-      setProgress((prev) => {
-        const completedQuestIds = Array.from(new Set([...prev.completedQuestIds, ...newlyCompleted]));
-        const nextOpen = QUESTS.find((q) => !completedQuestIds.includes(q.id));
-        return {
-          ...prev,
-          xp: prev.xp + bonusXp,
-          completedQuestIds,
-          activeQuestId: nextOpen ? nextOpen.id : prev.activeQuestId,
-        };
-      });
-      const firstQ = QUESTS.find((x) => x.id === newlyCompleted[0]);
-      soundEngine.playSynergyForge();
-      if (firstQ) {
-        pushToast(
-          `Crisis Resolved: ${firstQ.title}`,
-          `+${firstQ.xpReward} XP • Solara Isle Sustainability Rising!`,
-          'emerald'
-        );
-      }
-    }
-  }, [progress.completedLabTopicIds, progress.masteredTopicIds, progress.completedQuestIds, pushToast]);
+    return res.ok;
+  }, [pushToast]);
 
   const setViewMode = useCallback((mode: GameViewMode) => {
     soundEngine.playClick();
@@ -148,7 +172,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const startGame = useCallback(() => {
     soundEngine.startAmbient();
     soundEngine.playSuccess();
-    setProgress((prev) => ({ ...prev, started: true }));
+    const res = controllerRef.current!.commit({ type: 'start-game', at: Date.now() });
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
     pushToast(
       'Welcome to Solara Isle',
       'Explore districts with WASD or click beacons to run 3D IGCSE experiments!',
@@ -156,17 +182,22 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     );
   }, [pushToast]);
 
-  const openLabForTopic = useCallback((topicId: string) => {
-    soundEngine.playWarp();
-    setActiveLabTopicId(topicId);
-    setViewModeState('lab');
-  }, []);
+  const openLabForTopic = useCallback(
+    (topicId: string, returnView?: GameViewMode) => {
+      soundEngine.playWarp();
+      setLabReturnView(returnView ?? (viewMode === 'lab' ? labReturnView : viewMode));
+      setActiveLabTopicId(topicId);
+      setViewModeState('lab');
+    },
+    [viewMode, labReturnView]
+  );
 
   const closeLab = useCallback(() => {
     soundEngine.playClick();
+    setLastClosedLabTopicId(activeLabTopicId);
     setActiveLabTopicId(null);
-    setViewModeState('island');
-  }, []);
+    setViewModeState(labReturnView);
+  }, [activeLabTopicId, labReturnView]);
 
   const warpToDistrict = useCallback((id: DistrictId) => {
     soundEngine.playWarp();
@@ -174,12 +205,14 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveLabTopicId(null);
     setWarpTargetDistrictId(id);
     setSelectedDistrictId(id);
-    setProgress((prev) => ({
-      ...prev,
-      visitedDistrictIds: prev.visitedDistrictIds.includes(id)
-        ? prev.visitedDistrictIds
-        : [...prev.visitedDistrictIds, id],
-    }));
+    const res = controllerRef.current!.commit({
+      type: 'visit-district',
+      districtId: id,
+      awardXp: false,
+      at: Date.now(),
+    });
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
   }, []);
 
   const clearWarpTarget = useCallback(() => {
@@ -194,85 +227,149 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const setActiveQuest = useCallback((questId: string) => {
     soundEngine.playClick();
-    setProgress((prev) => ({ ...prev, activeQuestId: questId }));
+    const res = controllerRef.current!.commit({
+      type: 'set-active-quest',
+      questId,
+      at: Date.now(),
+    });
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
   }, []);
 
   const completeLabExperiment = useCallback(
-    (topicId: string) => {
-      setProgress((prev) => {
-        if (prev.completedLabTopicIds.includes(topicId)) return prev;
-        return {
-          ...prev,
-          xp: prev.xp + 120,
-          completedLabTopicIds: [...prev.completedLabTopicIds, topicId],
-        };
+    (topicId: string, evidence?: B8EvidenceRecord) => {
+      const res = controllerRef.current!.commit({
+        type: 'complete-lab',
+        topicId,
+        evidence,
+        at: Date.now(),
       });
-      soundEngine.playSuccess();
-      pushToast(`3D Experiment Complete (${topicId})`, '+120 XP • Concept telemetry logged!', 'emerald');
+      setStoredV2(res.state);
+      setSaveStatus(res.saveStatus);
+
+      if (res.rejectedReason) {
+        return {
+          ok: false,
+          xpAdded: 0,
+          verifiedLegacyUpgrade: false,
+          rejectedReason: res.rejectedReason,
+        };
+      }
+
+      if (res.xpAdded > 0) {
+        soundEngine.playSuccess();
+        const savedText = res.ok
+          ? `+${res.xpAdded} XP saved • Verified ${topicId} evidence logged.`
+          : `+${res.xpAdded} XP earned (save pending retry).`;
+        setLastSaveAnnouncement(savedText);
+        pushToast(`Experiment Verified (${topicId})`, savedText, 'emerald');
+      } else if (res.verifiedLegacyUpgrade) {
+        soundEngine.playSuccess();
+        const msg = res.ok
+          ? `Verified genuine ${topicId} evidence (historical XP retained, +0 XP).`
+          : `Verified genuine ${topicId} evidence (save pending retry, +0 XP).`;
+        setLastSaveAnnouncement(msg);
+        pushToast(`Evidence Verified (${topicId})`, msg, 'cyan');
+      } else if (!res.ok) {
+        setLastSaveAnnouncement(res.saveStatus.message ?? 'Save pending retry.');
+      }
+
+      announceNewlyCompletedQuests(res.addedEventIds);
+      return {
+        ok: true,
+        xpAdded: res.xpAdded,
+        verifiedLegacyUpgrade: res.verifiedLegacyUpgrade,
+      };
     },
-    [pushToast]
+    [pushToast, announceNewlyCompletedQuests]
   );
 
   const masterTopic = useCallback(
     (topicId: string) => {
-      setProgress((prev) => {
-        if (prev.masteredTopicIds.includes(topicId)) return prev;
-        return {
-          ...prev,
-          xp: prev.xp + 100,
-          masteredTopicIds: [...prev.masteredTopicIds, topicId],
-        };
+      const res = controllerRef.current!.commit({
+        type: 'master-topic',
+        topicId,
+        at: Date.now(),
       });
-      soundEngine.playSuccess();
-      pushToast(`IGCSE Objective Mastered (${topicId})`, '+100 XP • Ready to forge Synergy Bridges!', 'cyan');
+      setStoredV2(res.state);
+      setSaveStatus(res.saveStatus);
+      if (res.xpAdded > 0) {
+        soundEngine.playSuccess();
+        const msg = res.ok
+          ? `+100 XP saved • IGCSE Objective ${topicId} mastered.`
+          : '+100 XP earned (save pending retry).';
+        setLastSaveAnnouncement(msg);
+        pushToast(`IGCSE Objective Mastered (${topicId})`, msg, 'cyan');
+      }
+      announceNewlyCompletedQuests(res.addedEventIds);
     },
-    [pushToast]
+    [pushToast, announceNewlyCompletedQuests]
   );
 
   const forgeSynergy = useCallback(
     (synergyId: string, xpReward: number) => {
-      setProgress((prev) => {
-        if (prev.forgedSynergyIds.includes(synergyId)) return prev;
-        return {
-          ...prev,
-          xp: prev.xp + xpReward,
-          forgedSynergyIds: [...prev.forgedSynergyIds, synergyId],
-        };
+      const res = controllerRef.current!.commit({
+        type: 'forge-synergy',
+        synergyId,
+        xpReward,
+        at: Date.now(),
       });
-      soundEngine.playSynergyForge();
-      pushToast('Synergy Bridge Forged!', `+${xpReward} XP • Cross-disciplinary link activated`, 'violet');
+      setStoredV2(res.state);
+      setSaveStatus(res.saveStatus);
+      if (res.xpAdded > 0) {
+        soundEngine.playSynergyForge();
+        const msg = res.ok
+          ? `+${res.xpAdded} XP saved • Cross-disciplinary Synergy Bridge forged.`
+          : `+${res.xpAdded} XP earned (save pending retry).`;
+        setLastSaveAnnouncement(msg);
+        pushToast('Synergy Bridge Forged!', msg, 'violet');
+      }
     },
     [pushToast]
   );
 
   const visitDistrict = useCallback((districtId: DistrictId) => {
-    setProgress((prev) => {
-      if (prev.visitedDistrictIds.includes(districtId)) return prev;
-      return {
-        ...prev,
-        xp: prev.xp + 30,
-        visitedDistrictIds: [...prev.visitedDistrictIds, districtId],
-      };
+    const res = controllerRef.current!.commit({
+      type: 'visit-district',
+      districtId,
+      awardXp: true,
+      at: Date.now(),
     });
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
   }, []);
 
   const toggleSound = useCallback(() => {
-    setProgress((prev) => {
-      const next = !prev.soundEnabled;
-      soundEngine.setEnabled(next);
-      if (next) soundEngine.startAmbient();
-      return { ...prev, soundEnabled: next };
+    const nextSound = !progress.soundEnabled;
+    soundEngine.setEnabled(nextSound);
+    if (nextSound) soundEngine.startAmbient();
+    const res = controllerRef.current!.commit({
+      type: 'set-sound',
+      enabled: nextSound,
+      at: Date.now(),
     });
-  }, []);
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
+    if (res.ok) {
+      setLastSaveAnnouncement(nextSound ? 'Audio enabled and saved.' : 'Audio muted and saved.');
+    }
+  }, [progress.soundEnabled]);
 
   const resetProgress = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY);
-    setProgress({ ...DEFAULT_PROGRESS, started: true });
+    const fresh = controllerRef.current!.reset();
+    setStoredV2(fresh);
+    setSaveStatus(controllerRef.current!.getSaveStatus());
+    setLastSaveAnnouncement('Progress reset.');
     pushToast('Progress Reset', 'Starting a fresh Solara Isle Odyssey.', 'amber');
   }, [pushToast]);
 
+  const getTopicStatus = useCallback(
+    (topicId: string) => getTopicEvidenceStatus(storedV2, topicId),
+    [storedV2]
+  );
+
   const islandSustainability = useMemo(() => {
-    const labRatio = progress.completedLabTopicIds.length / ALL_TOPICS.length;
+    const labRatio = progress.verifiedLabTopicIds.length / ALL_TOPICS.length;
     const masteryRatio = progress.masteredTopicIds.length / ALL_TOPICS.length;
     const synergyRatio = progress.forgedSynergyIds.length / SYNERGY_BRIDGES.length;
     const score = Math.round((labRatio * 0.45 + masteryRatio * 0.35 + synergyRatio * 0.2) * 100);
@@ -290,6 +387,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const value: GameContextValue = {
     progress,
+    saveStatus,
+    retrySave,
+    getTopicStatus,
     viewMode,
     setViewMode,
     activeLabTopicId,
@@ -313,6 +413,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     islandSustainability,
     isDistrictResolved,
     toasts,
+    lastSaveAnnouncement,
+    lastClosedLabTopicId,
   };
 
   return <GameContext.Provider value={value}>{children}</GameContext.Provider>;
