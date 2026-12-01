@@ -4,6 +4,7 @@ import {
   STORAGE_KEY_V1,
   STORAGE_KEY_V2,
   StorageLike,
+  createEmptyStoredV2,
   getTopicEvidenceStatus,
   projectToPlayerProgress,
 } from '../state/progressStore';
@@ -29,12 +30,61 @@ class MockStorage implements StorageLike {
   removeItem(key: string): void {
     this.map.delete(key);
   }
+  keys(): string[] {
+    return Array.from(this.map.keys());
+  }
 }
 
-function makeValidB8Evidence() {
-  const r1 = createB8PotometerReading(B8_DEFAULTS, 1, '2026-11-30T10:00:00.000Z');
-  const r2 = createB8PotometerReading({ ...B8_DEFAULTS, airflow: 3.0 }, 2, '2026-11-30T10:01:00.000Z');
-  const res = evaluateB8Evidence([r1, r2], '2026-11-30T10:01:00.000Z');
+/**
+ * Wraps a shared StorageLike to deterministically inject an interleaved transaction
+ * on the FIRST getItem() call during a commit — capturing the old disk read, executing
+ * the competing controller's commit before returning the old value, then returning the
+ * stale old read to the paused caller.
+ */
+class InterleavingStorage implements StorageLike {
+  private base: StorageLike;
+  private onFirstRead: (() => void) | null = null;
+  private armed = false;
+
+  constructor(base: StorageLike) {
+    this.base = base;
+  }
+
+  armOnce(interleaveFn: () => void) {
+    this.onFirstRead = interleaveFn;
+    this.armed = true;
+  }
+
+  getItem(key: string): string | null {
+    const oldVal = this.base.getItem(key);
+    if (this.armed && this.onFirstRead) {
+      this.armed = false;
+      const fn = this.onFirstRead;
+      this.onFirstRead = null;
+      fn();
+    }
+    return oldVal;
+  }
+
+  setItem(key: string, value: string): void {
+    this.base.setItem(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.base.removeItem(key);
+  }
+}
+
+function seedInitialV2(storage: StorageLike) {
+  const init = createEmptyStoredV2(100);
+  init.prefs.started = { value: true, updatedAt: 100 };
+  storage.setItem(STORAGE_KEY_V2, JSON.stringify(init));
+}
+
+function makeValidB8Evidence(airflow = 3.0) {
+  const r1 = createB8PotometerReading(B8_DEFAULTS, 1, '2026-12-01T10:00:00.000Z');
+  const r2 = createB8PotometerReading({ ...B8_DEFAULTS, airflow }, 2, '2026-12-01T10:01:00.000Z');
+  const res = evaluateB8Evidence([r1, r2], '2026-12-01T10:01:00.000Z');
   if (!res.evidence) throw new Error('Expected valid B8 evidence');
   return res.evidence;
 }
@@ -44,14 +94,12 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     const storage = new MockStorage();
     const ctrl = new ProgressStoreController(storage);
 
-    // Reject B8 without valid evidence
     const rejected = ctrl.commit({ type: 'complete-lab', topicId: 'B8', at: 1000 });
     expect(rejected.ok).toBe(false);
     expect(rejected.xpAdded).toBe(0);
     expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(0);
     expect(getTopicEvidenceStatus(ctrl.getState(), 'B8')).toBe('incomplete');
 
-    // First valid B8 record awards exactly 120 XP
     const ev = makeValidB8Evidence();
     const first = ctrl.commit({ type: 'complete-lab', topicId: 'B8', evidence: ev, at: 2000 });
     expect(first.ok).toBe(true);
@@ -59,12 +107,10 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(120);
     expect(getTopicEvidenceStatus(ctrl.getState(), 'B8')).toBe('verified');
 
-    // Replay adds 0 additional XP
     const replay = ctrl.commit({ type: 'complete-lab', topicId: 'B8', evidence: ev, at: 3000 });
     expect(replay.xpAdded).toBe(0);
     expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(120);
 
-    // Survives fresh reload
     const reloaded = new ProgressStoreController(storage);
     const proj = projectToPlayerProgress(reloaded.getState());
     expect(proj.xp).toBe(120);
@@ -72,80 +118,201 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     expect(proj.evidenceByTopic['B8']?.variedFactor).toBe('airflow');
   });
 
-  it('preserves B6 and exact XP when a stale second tab toggles audio', () => {
-    const sharedStorage = new MockStorage();
-    const tabA = new ProgressStoreController(sharedStorage);
-    const tabB = new ProgressStoreController(sharedStorage);
+  it('preserves BOTH distinct labs (B6 & B3) and 240 XP under forced read-modify-write overlap with tie timestamp (Order A->B)', () => {
+    const shared = new MockStorage();
+    seedInitialV2(shared);
 
-    // Both start at identical 0 XP state; Tab A completes B6
-    tabA.commit({ type: 'start-game', at: 100 });
-    const resA = tabA.commit({ type: 'complete-lab', topicId: 'B6', at: 200 });
+    const storageA = new InterleavingStorage(shared);
+    const ctrlA = new ProgressStoreController(storageA);
+    const ctrlB = new ProgressStoreController(shared);
+
+    const resBHolder: { value: ReturnType<ProgressStoreController['commit']> | null } = { value: null };
+    storageA.armOnce(() => {
+      // Before A receives its old disk read, B commits distinct B3 at the EXACT same timestamp
+      resBHolder.value = ctrlB.commit({ type: 'complete-lab', topicId: 'B3', at: 5000 });
+    });
+
+    const resA = ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 5000 });
+    expect(resA.ok).toBe(true);
     expect(resA.xpAdded).toBe(120);
+    expect(resBHolder.value?.ok).toBe(true);
+    expect(resBHolder.value?.xpAdded).toBe(120);
 
-    // Stale Tab B (has not received storage event yet) toggles audio off
-    tabB.commit({ type: 'set-sound', enabled: false, at: 300 });
-
-    // Reload both tabs from shared storage
-    const reloadA = projectToPlayerProgress(new ProgressStoreController(sharedStorage).getState());
-    const reloadB = projectToPlayerProgress(new ProgressStoreController(sharedStorage).getState());
-
-    expect(reloadA.xp).toBe(120);
-    expect(reloadA.verifiedLabTopicIds).toContain('B6');
-    expect(reloadA.soundEnabled).toBe(false);
-    expect(reloadB).toEqual(reloadA);
+    // Open third controller directly from disk with NO further write (cold reload)
+    const ctrlC = new ProgressStoreController(shared);
+    const projC = projectToPlayerProgress(ctrlC.getState());
+    expect(projC.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6']);
+    expect(projC.xp).toBe(240);
   });
 
-  it('preserves distinct completions across two tabs in BOTH commit orders and deduplicates identical rewards', () => {
-    // Order 1: A commits B6, then B commits B3
-    const storage1 = new MockStorage();
-    const tabA1 = new ProgressStoreController(storage1);
-    const tabB1 = new ProgressStoreController(storage1);
-    tabA1.commit({ type: 'complete-lab', topicId: 'B6', at: 100 });
-    tabB1.commit({ type: 'complete-lab', topicId: 'B3', at: 200 });
-    const proj1 = projectToPlayerProgress(new ProgressStoreController(storage1).getState());
-    expect(proj1.xp).toBe(240);
-    expect(proj1.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6']);
+  it('preserves BOTH distinct labs (B3 & B6) and 240 XP under forced overlap in REVERSE order (Order B->A)', () => {
+    const shared = new MockStorage();
+    seedInitialV2(shared);
 
-    // Order 2: B commits B3, then A commits B6
-    const storage2 = new MockStorage();
-    const tabA2 = new ProgressStoreController(storage2);
-    const tabB2 = new ProgressStoreController(storage2);
-    tabB2.commit({ type: 'complete-lab', topicId: 'B3', at: 100 });
-    tabA2.commit({ type: 'complete-lab', topicId: 'B6', at: 200 });
-    const proj2 = projectToPlayerProgress(new ProgressStoreController(storage2).getState());
-    expect(proj2.xp).toBe(240);
-    expect(proj2.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6']);
+    const storageB = new InterleavingStorage(shared);
+    const ctrlA = new ProgressStoreController(shared);
+    const ctrlB = new ProgressStoreController(storageB);
 
-    // Duplicate reward submitted by both tabs adds 0 extra XP
-    const storage3 = new MockStorage();
-    const tabA3 = new ProgressStoreController(storage3);
-    const tabB3 = new ProgressStoreController(storage3);
-    tabA3.commit({ type: 'complete-lab', topicId: 'B6', at: 100 });
-    tabB3.commit({ type: 'complete-lab', topicId: 'B6', at: 200 });
-    const proj3 = projectToPlayerProgress(new ProgressStoreController(storage3).getState());
-    expect(proj3.xp).toBe(120);
-    expect(proj3.verifiedLabTopicIds).toEqual(['B6']);
+    const resAHolder: { value: ReturnType<ProgressStoreController['commit']> | null } = { value: null };
+    storageB.armOnce(() => {
+      resAHolder.value = ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 5000 });
+    });
+
+    const resB = ctrlB.commit({ type: 'complete-lab', topicId: 'B3', at: 5000 });
+    expect(resAHolder.value?.ok).toBe(true);
+    expect(resAHolder.value?.xpAdded).toBe(120);
+    expect(resB.ok).toBe(true);
+    expect(resB.xpAdded).toBe(120);
+
+    const ctrlC = new ProgressStoreController(shared);
+    const projC = projectToPlayerProgress(ctrlC.getState());
+    expect(projC.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6']);
+    expect(projC.xp).toBe(240);
   });
 
-  it('queues two failed writes, reports accurate warning, and recovers both with zero duplicates on retry', () => {
+  it('preserves verified B8 evidence + another lab (B6) in BOTH overlap orders with tie timestamps', () => {
+    const ev = makeValidB8Evidence(3.0);
+
+    // Order 1: A starts B8, B commits B6 while A's read is paused
+    {
+      const shared = new MockStorage();
+      seedInitialV2(shared);
+      const storageA = new InterleavingStorage(shared);
+      const ctrlA = new ProgressStoreController(storageA);
+      const ctrlB = new ProgressStoreController(shared);
+
+      storageA.armOnce(() => {
+        const rb = ctrlB.commit({ type: 'complete-lab', topicId: 'B6', at: 6000 });
+        expect(rb.ok).toBe(true);
+        expect(rb.xpAdded).toBe(120);
+      });
+      const ra = ctrlA.commit({ type: 'complete-lab', topicId: 'B8', evidence: ev, at: 6000 });
+      expect(ra.ok).toBe(true);
+      expect(ra.xpAdded).toBe(120);
+
+      const ctrlC = new ProgressStoreController(shared);
+      const projC = projectToPlayerProgress(ctrlC.getState());
+      expect(projC.verifiedLabTopicIds.sort()).toEqual(['B6', 'B8']);
+      expect(projC.xp).toBe(240);
+      expect(getTopicEvidenceStatus(ctrlC.getState(), 'B8')).toBe('verified');
+      expect(projC.evidenceByTopic['B8']?.deltaRateMm3PerMin).toBe(ev.deltaRateMm3PerMin);
+    }
+
+    // Order 2: A starts B6, B commits verified B8 while A's read is paused
+    {
+      const shared = new MockStorage();
+      seedInitialV2(shared);
+      const storageA = new InterleavingStorage(shared);
+      const ctrlA = new ProgressStoreController(storageA);
+      const ctrlB = new ProgressStoreController(shared);
+
+      storageA.armOnce(() => {
+        const rb = ctrlB.commit({ type: 'complete-lab', topicId: 'B8', evidence: ev, at: 6000 });
+        expect(rb.ok).toBe(true);
+        expect(rb.xpAdded).toBe(120);
+      });
+      const ra = ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 6000 });
+      expect(ra.ok).toBe(true);
+      expect(ra.xpAdded).toBe(120);
+
+      const ctrlC = new ProgressStoreController(shared);
+      const projC = projectToPlayerProgress(ctrlC.getState());
+      expect(projC.verifiedLabTopicIds.sort()).toEqual(['B6', 'B8']);
+      expect(projC.xp).toBe(240);
+      expect(getTopicEvidenceStatus(ctrlC.getState(), 'B8')).toBe('verified');
+      expect(projC.evidenceByTopic['B8']?.variedFactor).toBe('airflow');
+    }
+  });
+
+  it('deduplicates concurrent identical reward completions under forced overlap to exact 120 XP', () => {
+    const shared = new MockStorage();
+    seedInitialV2(shared);
+    const storageA = new InterleavingStorage(shared);
+    const ctrlA = new ProgressStoreController(storageA);
+    const ctrlB = new ProgressStoreController(shared);
+
+    storageA.armOnce(() => {
+      ctrlB.commit({ type: 'complete-lab', topicId: 'B6', at: 7000 });
+    });
+    ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 7000 });
+
+    const ctrlC = new ProgressStoreController(shared);
+    const projC = projectToPlayerProgress(ctrlC.getState());
+    expect(projC.verifiedLabTopicIds).toEqual(['B6']);
+    expect(projC.xp).toBe(120);
+  });
+
+  it('isolates preference changes (soundEnabled) from scoring under forced overlap in both orders', () => {
+    // Order 1: A commits B6, stale B toggles sound during overlap at tie timestamp
+    {
+      const shared = new MockStorage();
+      seedInitialV2(shared);
+      const storageA = new InterleavingStorage(shared);
+      const ctrlA = new ProgressStoreController(storageA);
+      const ctrlB = new ProgressStoreController(shared);
+
+      storageA.armOnce(() => {
+        ctrlB.commit({ type: 'set-sound', enabled: false, at: 8000 });
+      });
+      ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 8000 });
+
+      const ctrlC = new ProgressStoreController(shared);
+      const projC = projectToPlayerProgress(ctrlC.getState());
+      expect(projC.verifiedLabTopicIds).toEqual(['B6']);
+      expect(projC.xp).toBe(120);
+      expect(projC.soundEnabled).toBe(false);
+    }
+
+    // Order 2: B starts sound toggle, A commits B6 during overlap at tie timestamp
+    {
+      const shared = new MockStorage();
+      seedInitialV2(shared);
+      const storageB = new InterleavingStorage(shared);
+      const ctrlA = new ProgressStoreController(shared);
+      const ctrlB = new ProgressStoreController(storageB);
+
+      storageB.armOnce(() => {
+        ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 8000 });
+      });
+      ctrlB.commit({ type: 'set-sound', enabled: false, at: 8000 });
+
+      const ctrlC = new ProgressStoreController(shared);
+      const projC = projectToPlayerProgress(ctrlC.getState());
+      expect(projC.verifiedLabTopicIds).toEqual(['B6']);
+      expect(projC.xp).toBe(120);
+      expect(projC.soundEnabled).toBe(false);
+    }
+  });
+
+  it('aligns reward acknowledgment with durable state on storage failures, handles repeated retry, and flushes cleanly without duplicates', () => {
     const storage = new MockStorage();
     const ctrl = new ProgressStoreController(storage);
 
-    // Block persistence for two writes
+    // Block persistence for two pending writes
     storage.failWrites = true;
     const fail1 = ctrl.commit({ type: 'complete-lab', topicId: 'B6', at: 100 });
     expect(fail1.ok).toBe(false);
+    expect(fail1.xpAdded).toBe(0); // Durable XP added is 0 until persisted!
     expect(fail1.saveStatus.state).toBe('error');
     expect(fail1.saveStatus.pendingCount).toBe(1);
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(0);
 
     const fail2 = ctrl.commit({ type: 'complete-lab', topicId: 'B3', at: 200 });
     expect(fail2.ok).toBe(false);
+    expect(fail2.xpAdded).toBe(0);
     expect(fail2.saveStatus.state).toBe('error');
     expect(fail2.saveStatus.pendingCount).toBe(2);
     expect(fail2.saveStatus.message).toMatch(/2 pending progress updates/i);
-    expect(storage.getItem(STORAGE_KEY_V2)).toBeNull();
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(0);
 
-    // Restore persistence and retry
+    // Repeated retry while storage is STILL unavailable -> keeps both pending, stays honest
+    const failedRetry = ctrl.retrySave();
+    expect(failedRetry.ok).toBe(false);
+    expect(failedRetry.saveStatus.state).toBe('error');
+    expect(failedRetry.saveStatus.pendingCount).toBe(2);
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(0);
+
+    // Restore persistence and retry -> both flush durably with exact 240 XP and zero duplicates
     storage.failWrites = false;
     const retried = ctrl.retrySave();
     expect(retried.ok).toBe(true);
@@ -153,30 +320,45 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     expect(retried.saveStatus.state).toBe('saved');
     expect(retried.saveStatus.pendingCount).toBe(0);
     expect(retried.saveStatus.message).toBeNull();
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(240);
 
-    // Verify clean reload has both topics and exact 240 XP with zero duplicates
+    // Second idempotent retry adds 0
+    const repeatRetry = ctrl.retrySave();
+    expect(repeatRetry.ok).toBe(true);
+    expect(repeatRetry.flushedCount).toBe(0);
+
+    // Cold reload without any repair action sees both topics and exact 240 XP
     const reloaded = projectToPlayerProgress(new ProgressStoreController(storage).getState());
     expect(reloaded.xp).toBe(240);
     expect(reloaded.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6']);
+
+    // Unavailable (null) storage never fakes durable XP and exposes explicit retry state
+    const unavailableCtrl = new ProgressStoreController(null);
+    expect(unavailableCtrl.getSaveStatus().state).toBe('error');
+    const unavailCommit = unavailableCtrl.commit({ type: 'complete-lab', topicId: 'B6', at: 900 });
+    expect(unavailCommit.ok).toBe(false);
+    expect(unavailCommit.xpAdded).toBe(0);
+    expect(unavailCommit.saveStatus.state).toBe('error');
+    expect(unavailCommit.saveStatus.pendingCount).toBe(1);
+    expect(unavailCommit.saveStatus.pendingXp).toBe(120);
+    expect(projectToPlayerProgress(unavailableCtrl.getState()).xp).toBe(0);
   });
 
-  it('migrates legacy v1 fixtures retaining XP & quest state, flags legacy B8 as historical, and awards 0 duplicate XP upon genuine verification', () => {
+  it('maintains compatibility with an open valid v1 profile, keeps legacy B8 historical until verified, and awards B8 at most once on cold reload', () => {
     const storage = new MockStorage();
-    storage.setItem(
-      STORAGE_KEY_V1,
-      JSON.stringify({
-        started: true,
-        xp: 640, // e.g., B3 (120) + B8 legacy (120) + q6 (400)
-        completedLabTopicIds: ['B3', 'B8'],
-        masteredTopicIds: [],
-        forgedSynergyIds: [],
-        completedQuestIds: ['q6'],
-        activeQuestId: 'q1',
-        visitedDistrictIds: ['biodome'],
-        soundEnabled: true,
-        showExtendedOnly: false,
-      })
-    );
+    const v1Fixture = {
+      started: true,
+      xp: 640, // B3 (120) + legacy B8 (120) + q6 (400)
+      completedLabTopicIds: ['B3', 'B8'],
+      masteredTopicIds: [],
+      forgedSynergyIds: [],
+      completedQuestIds: ['q6'],
+      activeQuestId: 'q1',
+      visitedDistrictIds: ['biodome'],
+      soundEnabled: true,
+      showExtendedOnly: false,
+    };
+    storage.setItem(STORAGE_KEY_V1, JSON.stringify(v1Fixture));
 
     const ctrl = new ProgressStoreController(storage);
     const beforeVerify = projectToPlayerProgress(ctrl.getState());
@@ -185,25 +367,41 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     expect(getTopicEvidenceStatus(ctrl.getState(), 'B3')).toBe('verified');
     expect(getTopicEvidenceStatus(ctrl.getState(), 'B8')).toBe('historical-v1');
 
-    // Completing B6 does NOT auto-complete q1 while B8 is only historical v1 credit!
-    ctrl.commit({ type: 'complete-lab', topicId: 'B6', at: 500 });
-    const afterB6 = projectToPlayerProgress(ctrl.getState());
-    expect(afterB6.xp).toBe(760);
-    expect(afterB6.completedQuestIds).not.toContain('q1');
+    // v1 key remains intact & valid for an open legacy profile, and muting audio persists cleanly across cold reload
+    expect(storage.getItem(STORAGE_KEY_V1)).not.toBeNull();
+    ctrl.commit({ type: 'set-sound', enabled: false, at: 400 });
 
-    // Completing genuine B8 potometer verifies B8 (+0 duplicate B8 XP!) and resolves q1 (+450 XP quest reward!)
+    // Completing B6 does NOT auto-complete q1 while B8 is still historical-v1
+    const b6Res = ctrl.commit({ type: 'complete-lab', topicId: 'B6', at: 500 });
+    expect(b6Res.ok).toBe(true);
+    expect(b6Res.xpAdded).toBe(120);
+    const afterB6Cold = new ProgressStoreController(storage);
+    expect(projectToPlayerProgress(afterB6Cold.getState()).xp).toBe(760);
+    expect(projectToPlayerProgress(afterB6Cold.getState()).soundEnabled).toBe(false);
+    expect(projectToPlayerProgress(afterB6Cold.getState()).completedQuestIds).not.toContain('q1');
+    expect(getTopicEvidenceStatus(afterB6Cold.getState(), 'B8')).toBe('historical-v1');
+
+    // Genuine B8 potometer verification adds evidence, awards 0 duplicate B8 XP, and resolves q1 (+450 XP)
     const ev = makeValidB8Evidence();
-    const verifyRes = ctrl.commit({ type: 'complete-lab', topicId: 'B8', evidence: ev, at: 600 });
+    const verifyRes = afterB6Cold.commit({
+      type: 'complete-lab',
+      topicId: 'B8',
+      evidence: ev,
+      at: 600,
+    });
     expect(verifyRes.ok).toBe(true);
     expect(verifyRes.verifiedLegacyUpgrade).toBe(true);
-    // Only q1's 450 XP bonus was added — 0 duplicate XP for B8!
-    expect(verifyRes.xpAdded).toBe(450);
+    expect(verifyRes.xpAdded).toBe(450); // Only q1 quest reward; 0 duplicate B8 lab reward!
 
-    const reloaded = projectToPlayerProgress(new ProgressStoreController(storage).getState());
-    expect(reloaded.xp).toBe(1210); // 640 legacy + 120 B6 + 0 duplicate B8 + 450 q1
-    expect(reloaded.verifiedLabTopicIds).toContain('B8');
-    expect(reloaded.historicalUnverifiedLabIds).not.toContain('B8');
-    expect(reloaded.completedQuestIds).toContain('q1');
-    expect(reloaded.completedQuestIds).toContain('q6');
+    // Cold reload with NO repair action retains exact 1210 XP, verified B8 evidence, q1 + q6, and muted audio
+    const coldReload = new ProgressStoreController(storage);
+    const proj = projectToPlayerProgress(coldReload.getState());
+    expect(proj.xp).toBe(1210);
+    expect(proj.verifiedLabTopicIds).toContain('B8');
+    expect(proj.historicalUnverifiedLabIds).not.toContain('B8');
+    expect(proj.evidenceByTopic['B8']?.variedFactor).toBe('airflow');
+    expect(proj.completedQuestIds).toContain('q1');
+    expect(proj.completedQuestIds).toContain('q6');
+    expect(proj.soundEnabled).toBe(false);
   });
 });

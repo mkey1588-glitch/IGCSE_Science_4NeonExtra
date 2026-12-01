@@ -311,12 +311,14 @@ export const LabModal: React.FC = () => {
       const res = completeLabExperiment('B8', ev);
       if (res.ok) {
         if (res.xpAdded > 0) {
-          setActionMessage(`Verified B8 potometer evidence recorded (+${res.xpAdded} XP saved).`);
+          setActionMessage(`Verified B8 potometer evidence saved (+${res.xpAdded} XP).`);
         } else if (res.verifiedLegacyUpgrade) {
-          setActionMessage('Verified genuine B8 potometer evidence (historical XP retained, +0 XP).');
+          setActionMessage('Verified genuine B8 potometer evidence saved (historical XP retained, +0 XP).');
         } else {
-          setActionMessage('Updated B8 potometer evidence (+0 additional XP — already awarded).');
+          setActionMessage('Updated B8 potometer evidence saved (+0 additional XP — already awarded).');
         }
+      } else if (res.queuedForRetry) {
+        setActionMessage('B8 potometer evidence could not be saved yet — queued for Retry Save.');
       }
       return;
     }
@@ -327,8 +329,10 @@ export const LabModal: React.FC = () => {
     lastSubmittedEvidenceKeyRef.current = key;
     if (!progress.completedLabTopicIds.includes(topic.id)) {
       const res = completeLabExperiment(topic.id);
-      if (res.xpAdded > 0) {
-        setActionMessage(`Experiment ${topic.id} verified (+${res.xpAdded} XP).`);
+      if (res.ok && res.xpAdded > 0) {
+        setActionMessage(`Experiment ${topic.id} verified and saved (+${res.xpAdded} XP).`);
+      } else if (res.queuedForRetry) {
+        setActionMessage(`Experiment ${topic.id} completed but not yet saved — click Retry Save once storage is available.`);
       }
     }
   }, [telemetry?.goalMet, telemetry?.evidenceRecord, topic, progress.completedLabTopicIds, completeLabExperiment]);
@@ -338,6 +342,7 @@ export const LabModal: React.FC = () => {
   const meta = DISCIPLINE_META[topic.discipline];
   const topicStatus = getTopicStatus(topic.id);
   const labVerified = topicStatus === 'verified';
+  const labSavePending = saveStatus.pendingTopicIds.includes(topic.id);
   const isHistoricalB8 = topic.id === 'B8' && topicStatus === 'historical-v1';
   const topicMastered = progress.masteredTopicIds.includes(topic.id);
 
@@ -431,7 +436,15 @@ export const LabModal: React.FC = () => {
                   <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> VERIFIED
                 </span>
               )}
-              {isHistoricalB8 && (
+              {labSavePending && !labVerified && (
+                <span
+                  data-testid="lab-pending-badge"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] sm:text-xs font-mono"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" /> SAVE PENDING
+                </span>
+              )}
+              {isHistoricalB8 && !labSavePending && (
                 <span
                   data-testid="lab-historical-badge"
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] sm:text-xs font-mono"

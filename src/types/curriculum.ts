@@ -185,6 +185,8 @@ export type TopicEvidenceStatus = 'incomplete' | 'historical-v1' | 'verified';
 export interface SaveStatus {
   state: 'saved' | 'error';
   pendingCount: number;
+  pendingXp: number;
+  pendingTopicIds: string[];
   message: string | null;
   lastSavedAt: string | null;
 }

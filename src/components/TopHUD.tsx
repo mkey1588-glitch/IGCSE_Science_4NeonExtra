@@ -130,6 +130,14 @@ export const TopHUD: React.FC = () => {
               >
                 {progress.xp} XP
               </span>
+              {saveStatus.pendingXp > 0 && (
+                <span
+                  data-testid="hud-pending-xp"
+                  className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200"
+                >
+                  +{saveStatus.pendingXp} pending
+                </span>
+              )}
             </div>
           </div>
 

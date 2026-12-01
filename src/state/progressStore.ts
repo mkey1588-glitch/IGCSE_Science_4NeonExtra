@@ -5,17 +5,31 @@ import {
   SaveStatus,
   TopicEvidenceStatus,
 } from '../types/curriculum';
+import { ALL_TOPICS } from '../data/curriculum';
+import { DISTRICTS } from '../data/districts';
 import { QUESTS, QUEST_MAP } from '../data/quests';
-import { SYNERGY_MAP } from '../data/synergies';
+import { SYNERGY_BRIDGES, SYNERGY_MAP } from '../data/synergies';
 import { evaluateB8Evidence } from '../models/biodomeModels';
 
 export const STORAGE_KEY_V1 = 'solara-isle-igcse-v1';
 export const STORAGE_KEY_V2 = 'solara-isle-igcse-v2';
 
+// Per-record disjoint key prefixes (eliminates cross-tab monolithic read-modify-write clobbering)
+export const KEY_PREFIX = 'solara-isle:v2:';
+export const EVENT_KEY_PREFIX = `${KEY_PREFIX}ev:`;
+export const EVIDENCE_KEY_PREFIX = `${KEY_PREFIX}evidence:`;
+export const PREF_KEY_PREFIX = `${KEY_PREFIX}pref:`;
+export const LEGACY_META_KEY = `${KEY_PREFIX}legacy`;
+
+// Epoch timestamp reserved for migrated v1 baseline preferences so any explicit v2 preference change wins
+const V1_BASELINE_PREF_TS = 1;
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+  readonly length?: number;
+  key?(index: number): string | null;
 }
 
 export interface RewardEvent {
@@ -72,6 +86,50 @@ interface LegacyProgressV1 {
   showExtendedOnly?: boolean;
 }
 
+const CANONICAL_RECORD_KEYS: readonly string[] = (() => {
+  const keys: string[] = [
+    LEGACY_META_KEY,
+    `${PREF_KEY_PREFIX}started`,
+    `${PREF_KEY_PREFIX}soundEnabled`,
+    `${PREF_KEY_PREFIX}activeQuestId`,
+    `${PREF_KEY_PREFIX}showExtendedOnly`,
+    `${EVENT_KEY_PREFIX}legacy-xp:v1`,
+    `${EVIDENCE_KEY_PREFIX}B8`,
+  ];
+  for (const t of ALL_TOPICS) {
+    keys.push(`${EVENT_KEY_PREFIX}lab:${t.id}`);
+    keys.push(`${EVENT_KEY_PREFIX}mastery:${t.id}`);
+  }
+  for (const s of SYNERGY_BRIDGES) {
+    keys.push(`${EVENT_KEY_PREFIX}synergy:${s.id}`);
+  }
+  for (const q of QUESTS) {
+    keys.push(`${EVENT_KEY_PREFIX}quest:${q.id}`);
+  }
+  for (const d of DISTRICTS) {
+    if (d.id !== 'biodome') {
+      keys.push(`${EVENT_KEY_PREFIX}district:${d.id}`);
+    }
+  }
+  return keys;
+})();
+
+function listPerRecordKeys(storage: StorageLike): string[] {
+  // Prefer native key enumeration when supported (browser localStorage: O(saved items))
+  if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+    const found: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.startsWith(KEY_PREFIX)) {
+        found.push(k);
+      }
+    }
+    return found;
+  }
+  // Minimal 3-method StorageLike fallback: scan finite canonical curriculum key manifest
+  return [...CANONICAL_RECORD_KEYS];
+}
+
 export function createEmptyStoredV2(nowMs = 0): StoredProgressV2 {
   return {
     schemaVersion: 2,
@@ -99,23 +157,24 @@ function isValidB8Evidence(evidence?: B8EvidenceRecord): evidence is B8EvidenceR
 /**
  * Migrate a legacy v1 snapshot into the v2 event-sourced ledger while:
  * - Preserving exact historical XP and quest state
- * - Treating legacy B8 (which lacked potometer evidence) as historical credit requiring fresh potometer verification
+ * - Keeping baseline preference timestamps at V1_BASELINE_PREF_TS (1) so v2 pref changes always win
+ * - Treating legacy B8 (which lacked potometer evidence) as historical credit requiring genuine verification
  */
 export function migrateV1ToV2(v1: LegacyProgressV1, nowMs = Date.now()): StoredProgressV2 {
   const nowIso = new Date(nowMs).toISOString();
-  const state = createEmptyStoredV2(nowMs);
-  state.prefs.started = { value: Boolean(v1.started), updatedAt: nowMs };
+  const state = createEmptyStoredV2(0);
+  state.prefs.started = { value: Boolean(v1.started), updatedAt: V1_BASELINE_PREF_TS };
   state.prefs.soundEnabled = {
     value: typeof v1.soundEnabled === 'boolean' ? v1.soundEnabled : true,
-    updatedAt: nowMs,
+    updatedAt: V1_BASELINE_PREF_TS,
   };
   state.prefs.activeQuestId = {
     value: typeof v1.activeQuestId === 'string' && v1.activeQuestId ? v1.activeQuestId : 'q1',
-    updatedAt: nowMs,
+    updatedAt: V1_BASELINE_PREF_TS,
   };
   state.prefs.showExtendedOnly = {
     value: Boolean(v1.showExtendedOnly),
-    updatedAt: nowMs,
+    updatedAt: V1_BASELINE_PREF_TS,
   };
 
   const legacyUnverifiedLabIds: string[] = [];
@@ -236,7 +295,6 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
     const ea = a.events[id];
     const eb = b.events[id];
     if (ea && eb) {
-      // Upgrade historical-v1 -> verified if either side has verified evidence, preserving canonical single XP
       const preferB =
         (eb.source === 'verified' && ea.source !== 'verified') ||
         (eb.source === ea.source && Boolean(eb.evidence) && !ea.evidence) ||
@@ -256,6 +314,20 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
       }
       merged.events[id] = only;
     }
+  }
+
+  // Ensure valid evidenceByTopic['B8'] always produces/upgrades verified lab:B8 even if a race delayed lab:B8
+  if (merged.evidenceByTopic['B8'] && isValidB8Evidence(merged.evidenceByTopic['B8'])) {
+    const ev = merged.events['lab:B8'];
+    merged.events['lab:B8'] = {
+      id: 'lab:B8',
+      kind: 'lab',
+      targetId: 'B8',
+      xp: ev ? ev.xp : 120,
+      recordedAt: ev?.recordedAt ?? merged.evidenceByTopic['B8'].verifiedAt,
+      source: 'verified',
+      evidence: merged.evidenceByTopic['B8'],
+    };
   }
 
   // 3. Per-field LWW register merge for preferences
@@ -300,7 +372,9 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
     );
     merged.legacyMetadata = {
       migratedFromV1At:
-        a.legacyMetadata?.migratedFromV1At ?? b.legacyMetadata?.migratedFromV1At ?? new Date().toISOString(),
+        a.legacyMetadata?.migratedFromV1At ??
+        b.legacyMetadata?.migratedFromV1At ??
+        new Date().toISOString(),
       legacyUnverifiedLabIds: Array.from(unverifiedSet),
       legacyCompletedQuestIds: legacyQuests,
     };
@@ -346,6 +420,9 @@ export function reconcileQuests(input: StoredProgressV2): StoredProgressV2 {
 export interface MutationApplyResult {
   nextState: StoredProgressV2;
   addedEventIds: string[];
+  updatedEventIds: string[];
+  updatedEvidenceTopicIds: string[];
+  updatedPrefs: Array<keyof StoredProgressV2['prefs']>;
   xpAdded: number;
   verifiedLegacyUpgrade: boolean;
   rejectedReason?: string;
@@ -359,12 +436,16 @@ export function applyMutation(
   const nowIso = new Date(mutation.at).toISOString();
   const prevXp = computeTotalXp(current);
   const prevEventIds = new Set(Object.keys(current.events));
+  const updatedEventIds = new Set<string>();
+  const updatedEvidenceTopicIds = new Set<string>();
+  const updatedPrefs = new Set<keyof StoredProgressV2['prefs']>();
   let verifiedLegacyUpgrade = false;
 
   switch (mutation.type) {
     case 'start-game': {
       if (mutation.at >= next.prefs.started.updatedAt) {
         next.prefs.started = { value: true, updatedAt: mutation.at };
+        updatedPrefs.add('started');
       }
       break;
     }
@@ -372,6 +453,7 @@ export function applyMutation(
     case 'set-sound': {
       if (mutation.at >= next.prefs.soundEnabled.updatedAt) {
         next.prefs.soundEnabled = { value: mutation.enabled, updatedAt: mutation.at };
+        updatedPrefs.add('soundEnabled');
       }
       break;
     }
@@ -379,6 +461,7 @@ export function applyMutation(
     case 'set-active-quest': {
       if (mutation.at >= next.prefs.activeQuestId.updatedAt) {
         next.prefs.activeQuestId = { value: mutation.questId, updatedAt: mutation.at };
+        updatedPrefs.add('activeQuestId');
       }
       break;
     }
@@ -390,6 +473,9 @@ export function applyMutation(
           return {
             nextState: current,
             addedEventIds: [],
+            updatedEventIds: [],
+            updatedEvidenceTopicIds: [],
+            updatedPrefs: [],
             xpAdded: 0,
             verifiedLegacyUpgrade: false,
             rejectedReason:
@@ -397,6 +483,7 @@ export function applyMutation(
           };
         }
         next.evidenceByTopic['B8'] = evidence;
+        updatedEvidenceTopicIds.add('B8');
       }
 
       const eventId = `lab:${topicId}`;
@@ -411,6 +498,7 @@ export function applyMutation(
           source: 'verified',
           evidence: topicId === 'B8' ? evidence : undefined,
         };
+        updatedEventIds.add(eventId);
       } else if (existing.source === 'historical-v1' && topicId === 'B8' && evidence) {
         // Upgrade legacy unverified B8 to verified WITHOUT awarding duplicate XP!
         next.events[eventId] = {
@@ -423,13 +511,14 @@ export function applyMutation(
           next.legacyMetadata.legacyUnverifiedLabIds =
             next.legacyMetadata.legacyUnverifiedLabIds.filter((id) => id !== 'B8');
         }
+        updatedEventIds.add(eventId);
         verifiedLegacyUpgrade = true;
       } else if (topicId === 'B8' && evidence) {
-        // Refresh evidence record on replay with 0 additional XP
         next.events[eventId] = {
           ...existing,
           evidence,
         };
+        updatedEventIds.add(eventId);
       }
       break;
     }
@@ -445,6 +534,7 @@ export function applyMutation(
           recordedAt: nowIso,
           source: 'verified',
         };
+        updatedEventIds.add(eventId);
       }
       break;
     }
@@ -461,6 +551,7 @@ export function applyMutation(
           recordedAt: nowIso,
           source: 'verified',
         };
+        updatedEventIds.add(eventId);
       }
       break;
     }
@@ -477,6 +568,7 @@ export function applyMutation(
             recordedAt: nowIso,
             source: 'verified',
           };
+          updatedEventIds.add(eventId);
         }
       }
       break;
@@ -484,21 +576,29 @@ export function applyMutation(
   }
 
   const reconciled = reconcileQuests(next);
+  const addedEventIds = Object.keys(reconciled.events).filter((id) => !prevEventIds.has(id));
+  for (const id of addedEventIds) {
+    updatedEventIds.add(id);
+  }
+
   // Advance active quest automatically only if current active quest just became completed
   const activeQId = reconciled.prefs.activeQuestId.value;
   if (!prevEventIds.has(`quest:${activeQId}`) && reconciled.events[`quest:${activeQId}`]) {
     const nextOpen = QUESTS.find((q) => !reconciled.events[`quest:${q.id}`]);
     if (nextOpen) {
       reconciled.prefs.activeQuestId = { value: nextOpen.id, updatedAt: mutation.at };
+      updatedPrefs.add('activeQuestId');
     }
   }
 
-  const addedEventIds = Object.keys(reconciled.events).filter((id) => !prevEventIds.has(id));
   const xpAdded = computeTotalXp(reconciled) - prevXp;
 
   return {
     nextState: reconciled,
     addedEventIds,
+    updatedEventIds: Array.from(updatedEventIds),
+    updatedEvidenceTopicIds: Array.from(updatedEvidenceTopicIds),
+    updatedPrefs: Array.from(updatedPrefs),
     xpAdded,
     verifiedLegacyUpgrade,
   };
@@ -572,29 +672,94 @@ export function projectToPlayerProgress(state: StoredProgressV2): PlayerProgress
   };
 }
 
+function readPerRecordLayer(storage: StorageLike): StoredProgressV2 {
+  const layer = createEmptyStoredV2(0);
+  const keys = listPerRecordKeys(storage);
+
+  for (const key of keys) {
+    const raw = storage.getItem(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (key.startsWith(EVENT_KEY_PREFIX)) {
+        const ev = parsed as RewardEvent;
+        if (ev && typeof ev.id === 'string' && typeof ev.xp === 'number') {
+          layer.events[ev.id] = ev;
+        }
+      } else if (key.startsWith(EVIDENCE_KEY_PREFIX)) {
+        const topicId = key.slice(EVIDENCE_KEY_PREFIX.length);
+        const rec = parsed as B8EvidenceRecord;
+        if (topicId === 'B8' && isValidB8Evidence(rec)) {
+          layer.evidenceByTopic[topicId] = rec;
+        }
+      } else if (key.startsWith(PREF_KEY_PREFIX)) {
+        const prefKey = key.slice(PREF_KEY_PREFIX.length) as keyof StoredProgressV2['prefs'];
+        if (
+          parsed &&
+          typeof parsed.updatedAt === 'number' &&
+          prefKey in layer.prefs
+        ) {
+          (layer.prefs as Record<string, PreferenceField<unknown>>)[prefKey] = parsed;
+        }
+      } else if (key === LEGACY_META_KEY && parsed && typeof parsed === 'object') {
+        layer.legacyMetadata = parsed;
+      }
+    } catch {
+      // Ignore single malformed record without discarding valid records
+    }
+  }
+  return layer;
+}
+
+/**
+ * Cold-read durable state by CRDT-merging:
+ * 1) Any legacy v1 profile (if still present/open),
+ * 2) Any Round-1 monolithic v2 blob (backwards compatible, never overwritten by new commits),
+ * 3) All disjoint per-key v2 event, evidence, and preference records.
+ */
 export function readStoredV2FromStorage(storage: StorageLike | null): {
   state: StoredProgressV2;
   migratedFromV1: boolean;
   readError: string | null;
 } {
   if (!storage) {
-    return { state: createEmptyStoredV2(0), migratedFromV1: false, readError: null };
+    return {
+      state: createEmptyStoredV2(0),
+      migratedFromV1: false,
+      readError: 'Browser storage is unavailable',
+    };
   }
   try {
-    const rawV2 = storage.getItem(STORAGE_KEY_V2);
-    if (rawV2) {
-      const parsed = JSON.parse(rawV2) as StoredProgressV2;
-      if (parsed && parsed.schemaVersion === 2 && parsed.events && parsed.prefs) {
-        return { state: reconcileQuests(parsed), migratedFromV1: false, readError: null };
-      }
-    }
+    let acc = createEmptyStoredV2(0);
+    let migratedFromV1 = false;
+
     const rawV1 = storage.getItem(STORAGE_KEY_V1);
     if (rawV1) {
-      const parsedV1 = JSON.parse(rawV1) as LegacyProgressV1;
-      const migrated = migrateV1ToV2(parsedV1);
-      return { state: migrated, migratedFromV1: true, readError: null };
+      try {
+        const parsedV1 = JSON.parse(rawV1) as LegacyProgressV1;
+        acc = mergeStoredV2(acc, migrateV1ToV2(parsedV1));
+        migratedFromV1 = true;
+      } catch {
+        // Ignore malformed legacy v1 blob
+      }
     }
-    return { state: createEmptyStoredV2(0), migratedFromV1: false, readError: null };
+
+    const rawV2Blob = storage.getItem(STORAGE_KEY_V2);
+    if (rawV2Blob) {
+      try {
+        const parsedV2 = JSON.parse(rawV2Blob) as StoredProgressV2;
+        if (parsedV2 && parsedV2.schemaVersion === 2 && parsedV2.events && parsedV2.prefs) {
+          acc = mergeStoredV2(acc, parsedV2);
+        }
+      } catch {
+        // Ignore malformed legacy v2 blob
+      }
+    }
+
+    const perRecord = readPerRecordLayer(storage);
+    acc = mergeStoredV2(acc, perRecord);
+
+    return { state: acc, migratedFromV1, readError: null };
   } catch (err) {
     return {
       state: createEmptyStoredV2(0),
@@ -617,8 +782,12 @@ export interface CommitOutcome {
 
 /**
  * Durable multi-tab ProgressStoreController:
- * - Every commit reads the latest storage snapshot, CRDT-merges pending + new mutations, and writes back.
- * - Failed writes stay queued in pendingMutations with an explicit SaveStatus error and retrySave() recovery.
+ * - Persists each reward event, evidence record, and preference under its own disjoint key
+ *   (eliminating cross-tab monolithic read-modify-write clobbering even under overlapping commits
+ *   at identical timestamps).
+ * - Reward acknowledgment and getState() strictly reflect DURABLE persisted state.
+ * - Failed storage writes remain queued in pendingMutations with an explicit retry status until
+ *   storage succeeds.
  */
 export class ProgressStoreController {
   private storage: StorageLike | null;
@@ -633,41 +802,44 @@ export class ProgressStoreController {
     this.saveStatus = {
       state: loaded.readError ? 'error' : 'saved',
       pendingCount: 0,
+      pendingXp: 0,
+      pendingTopicIds: [],
       message: loaded.readError
-        ? `Could not read saved progress (${loaded.readError}). Progress will stay in memory until storage is available.`
+        ? `Could not read saved progress (${loaded.readError}). Progress will stay queued until storage is available.`
         : null,
       lastSavedAt: null,
     };
-
-    // Persist migrated v1 -> v2 immediately if storage allows (silently preserve in-memory if blocked)
-    if (loaded.migratedFromV1 && storage) {
-      try {
-        storage.setItem(STORAGE_KEY_V2, JSON.stringify(this.persistedState));
-        this.saveStatus.lastSavedAt = new Date().toISOString();
-      } catch {
-        // Keep migrated state in memory; next mutation/retry will persist it
-      }
-    }
   }
 
+  /**
+   * Returns strictly DURABLE persisted state (never prematurely acknowledging unpersisted failed writes).
+   */
   public getState(): StoredProgressV2 {
-    return this.computeEffectiveState(this.persistedState);
+    return cloneV2(this.persistedState);
   }
 
   public getSaveStatus(): SaveStatus {
-    return { ...this.saveStatus };
+    return {
+      ...this.saveStatus,
+      pendingTopicIds: [...this.saveStatus.pendingTopicIds],
+    };
   }
 
   public getPendingCount(): number {
     return this.pendingMutations.length;
   }
 
-  private computeEffectiveState(base: StoredProgressV2): StoredProgressV2 {
-    let acc = cloneV2(base);
-    for (const mut of this.pendingMutations) {
-      acc = applyMutation(acc, mut).nextState;
+  private computePendingPreview(): { pendingXp: number; pendingTopicIds: string[] } {
+    let preview = cloneV2(this.persistedState);
+    const topicIds = new Set<string>();
+    for (const m of this.pendingMutations) {
+      if (m.type === 'complete-lab') {
+        topicIds.add(m.topicId);
+      }
+      preview = applyMutation(preview, m).nextState;
     }
-    return acc;
+    const pendingXp = Math.max(0, computeTotalXp(preview) - computeTotalXp(this.persistedState));
+    return { pendingXp, pendingTopicIds: Array.from(topicIds) };
   }
 
   public syncFromStorage(): StoredProgressV2 {
@@ -679,126 +851,194 @@ export class ProgressStoreController {
   }
 
   public commit(mutation: ProgressMutation): CommitOutcome {
-    // Pre-validate mutation against effective state (reject invalid B8 completions cleanly without queuing!)
-    const beforeEffective = this.getState();
-    const preview = applyMutation(beforeEffective, mutation);
-    if (preview.rejectedReason) {
+    // Validate against effective state (durable + already queued) before queuing
+    let effective = cloneV2(this.persistedState);
+    for (const m of this.pendingMutations) {
+      effective = applyMutation(effective, m).nextState;
+    }
+    const check = applyMutation(effective, mutation);
+    if (check.rejectedReason) {
       return {
         ok: false,
-        state: beforeEffective,
+        state: this.getState(),
         addedEventIds: [],
         xpAdded: 0,
         verifiedLegacyUpgrade: false,
         flushedCount: 0,
         saveStatus: this.getSaveStatus(),
-        rejectedReason: preview.rejectedReason,
+        rejectedReason: check.rejectedReason,
       };
     }
 
     this.pendingMutations.push(mutation);
-    const flushRes = this.flushPending();
-    return {
-      ok: flushRes.ok,
-      state: flushRes.state,
-      addedEventIds: preview.addedEventIds,
-      xpAdded: preview.xpAdded,
-      verifiedLegacyUpgrade: preview.verifiedLegacyUpgrade,
-      flushedCount: flushRes.flushedCount,
-      saveStatus: flushRes.saveStatus,
-    };
-  }
-
-  public retrySave(): {
-    ok: boolean;
-    state: StoredProgressV2;
-    flushedCount: number;
-    saveStatus: SaveStatus;
-  } {
     return this.flushPending();
   }
 
-  private flushPending(): {
-    ok: boolean;
-    state: StoredProgressV2;
-    flushedCount: number;
-    saveStatus: SaveStatus;
-  } {
-    // Step 1: Read latest disk state from other tabs and merge with our last known persisted state
-    const loaded = readStoredV2FromStorage(this.storage);
-    const mergedBase = loaded.readError
-      ? cloneV2(this.persistedState)
-      : mergeStoredV2(this.persistedState, loaded.state);
+  public retrySave(): CommitOutcome {
+    return this.flushPending();
+  }
 
-    // Step 2: Replay all pending mutations deterministically on top of merged disk state
-    const candidate = this.computeEffectiveState(mergedBase);
-    const countToFlush = this.pendingMutations.length;
-
+  private writeDeltaRecords(res: MutationApplyResult): void {
     if (!this.storage) {
-      this.persistedState = candidate;
-      this.pendingMutations = [];
-      this.saveStatus = {
-        state: 'saved',
-        pendingCount: 0,
-        message: null,
-        lastSavedAt: new Date().toISOString(),
-      };
-      return { ok: true, state: candidate, flushedCount: countToFlush, saveStatus: this.getSaveStatus() };
+      throw new Error('Browser storage is unavailable');
     }
 
-    try {
-      this.storage.setItem(STORAGE_KEY_V2, JSON.stringify(candidate));
-      this.persistedState = candidate;
-      this.pendingMutations = [];
-      this.saveStatus = {
-        state: 'saved',
-        pendingCount: 0,
-        message: null,
-        lastSavedAt: new Date().toISOString(),
-      };
-      return { ok: true, state: candidate, flushedCount: countToFlush, saveStatus: this.getSaveStatus() };
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Storage write failed';
-      const pending = this.pendingMutations.length;
-      this.saveStatus = {
-        state: 'error',
-        pendingCount: pending,
-        message: `Could not save ${pending} pending progress update${pending === 1 ? '' : 's'} (${reason}). Your earned progress is kept safely in this tab — restore storage access and click Retry Save.`,
-        lastSavedAt: this.saveStatus.lastSavedAt,
-      };
-      return {
-        ok: false,
-        state: candidate,
-        flushedCount: 0,
-        saveStatus: this.getSaveStatus(),
-      };
+    // 1. Write evidence keys FIRST so verified lab events never exist without their evidence on disk
+    for (const tid of res.updatedEvidenceTopicIds) {
+      const rec = res.nextState.evidenceByTopic[tid];
+      if (rec) {
+        this.storage.setItem(`${EVIDENCE_KEY_PREFIX}${tid}`, JSON.stringify(rec));
+      }
     }
+
+    // 2. Write each touched reward event under its own disjoint key
+    for (const evId of res.updatedEventIds) {
+      const ev = res.nextState.events[evId];
+      if (ev) {
+        this.storage.setItem(`${EVENT_KEY_PREFIX}${evId}`, JSON.stringify(ev));
+      }
+    }
+
+    // 3. Write each touched preference under its own isolated key (physically separated from scoring!)
+    for (const prefKey of res.updatedPrefs) {
+      const prefVal = res.nextState.prefs[prefKey];
+      this.storage.setItem(`${PREF_KEY_PREFIX}${prefKey}`, JSON.stringify(prefVal));
+    }
+  }
+
+  private flushPending(): CommitOutcome {
+    const loadedBefore = readStoredV2FromStorage(this.storage);
+    let working = loadedBefore.readError
+      ? cloneV2(this.persistedState)
+      : mergeStoredV2(this.persistedState, loadedBefore.state);
+
+    let flushedCount = 0;
+    let totalDurableXpAdded = 0;
+    const allAddedEventIds: string[] = [];
+    let anyLegacyUpgrade = false;
+
+    while (this.pendingMutations.length > 0) {
+      const mut = this.pendingMutations[0];
+      const applied = applyMutation(working, mut);
+
+      try {
+        // Persist ONLY this mutation's disjoint per-record keys!
+        this.writeDeltaRecords(applied);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Storage write failed';
+        const { pendingXp, pendingTopicIds } = this.computePendingPreview();
+        const remaining = this.pendingMutations.length;
+        this.saveStatus = {
+          state: 'error',
+          pendingCount: remaining,
+          pendingXp,
+          pendingTopicIds,
+          message: `Could not save ${remaining} pending progress update${remaining === 1 ? '' : 's'}${pendingXp > 0 ? ` (${pendingXp} XP unsaved)` : ''} (${reason}). Restore storage access and click Retry Save.`,
+          lastSavedAt: this.saveStatus.lastSavedAt,
+        };
+        return {
+          ok: false,
+          state: this.getState(),
+          addedEventIds: allAddedEventIds,
+          xpAdded: totalDurableXpAdded,
+          verifiedLegacyUpgrade: anyLegacyUpgrade,
+          flushedCount,
+          saveStatus: this.getSaveStatus(),
+        };
+      }
+
+      // Write succeeded durably!
+      this.pendingMutations.shift();
+      flushedCount++;
+      totalDurableXpAdded += applied.xpAdded;
+      allAddedEventIds.push(...applied.addedEventIds);
+      if (applied.verifiedLegacyUpgrade) anyLegacyUpgrade = true;
+      working = applied.nextState;
+      this.persistedState = cloneV2(working);
+    }
+
+    // Post-write read-merge so our in-memory durable state also incorporates any concurrently written sibling keys
+    if (this.storage && flushedCount > 0) {
+      const postRead = readStoredV2FromStorage(this.storage);
+      if (!postRead.readError) {
+        const prevEventIds = new Set(Object.keys(postRead.state.events));
+        const mergedAfter = mergeStoredV2(this.persistedState, postRead.state);
+        // If concurrent distinct completions combined to unlock a quest, persist that quest event too!
+        const newlyUnlockedQuests = Object.keys(mergedAfter.events).filter(
+          (id) => id.startsWith('quest:') && !prevEventIds.has(id)
+        );
+        for (const qid of newlyUnlockedQuests) {
+          try {
+            this.storage.setItem(`${EVENT_KEY_PREFIX}${qid}`, JSON.stringify(mergedAfter.events[qid]));
+            allAddedEventIds.push(qid);
+          } catch {
+            // Reconciled deterministically on cold read anyway
+          }
+        }
+        this.persistedState = mergedAfter;
+      }
+    }
+
+    this.saveStatus = {
+      state: 'saved',
+      pendingCount: 0,
+      pendingXp: 0,
+      pendingTopicIds: [],
+      message: null,
+      lastSavedAt: new Date().toISOString(),
+    };
+
+    return {
+      ok: true,
+      state: this.getState(),
+      addedEventIds: allAddedEventIds,
+      xpAdded: totalDurableXpAdded,
+      verifiedLegacyUpgrade: anyLegacyUpgrade,
+      flushedCount,
+      saveStatus: this.getSaveStatus(),
+    };
   }
 
   public reset(): StoredProgressV2 {
     this.pendingMutations = [];
-    const fresh = createEmptyStoredV2(Date.now());
-    fresh.prefs.started = { value: true, updatedAt: Date.now() };
-    this.persistedState = fresh;
+    const now = Date.now();
+    const fresh = createEmptyStoredV2(0);
+    fresh.prefs.started = { value: true, updatedAt: now };
 
     if (this.storage) {
       try {
         this.storage.removeItem(STORAGE_KEY_V1);
-        this.storage.setItem(STORAGE_KEY_V2, JSON.stringify(fresh));
+        this.storage.removeItem(STORAGE_KEY_V2);
+        const existingKeys = listPerRecordKeys(this.storage);
+        for (const k of existingKeys) {
+          this.storage.removeItem(k);
+        }
+        this.storage.setItem(
+          `${PREF_KEY_PREFIX}started`,
+          JSON.stringify(fresh.prefs.started)
+        );
+        this.persistedState = fresh;
         this.saveStatus = {
           state: 'saved',
           pendingCount: 0,
+          pendingXp: 0,
+          pendingTopicIds: [],
           message: null,
-          lastSavedAt: new Date().toISOString(),
+          lastSavedAt: new Date(now).toISOString(),
         };
       } catch (err) {
         const reason = err instanceof Error ? err.message : 'Storage reset failed';
         this.saveStatus = {
           state: 'error',
           pendingCount: 1,
+          pendingXp: 0,
+          pendingTopicIds: [],
           message: `Could not clear browser storage (${reason}). Click Retry Save after restoring storage.`,
           lastSavedAt: this.saveStatus.lastSavedAt,
         };
       }
+    } else {
+      this.persistedState = fresh;
     }
     return this.getState();
   }

@@ -20,8 +20,8 @@ async function seedStartedEmpty(page) {
   await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
   await page.evaluate(
     ([v1, v2]) => {
+      localStorage.clear();
       localStorage.removeItem(v1);
-      localStorage.removeItem(v2);
       localStorage.setItem(
         v2,
         JSON.stringify({
@@ -43,6 +43,89 @@ async function seedStartedEmpty(page) {
   await page.waitForSelector('[data-testid="hud-xp"]');
 }
 
+/**
+ * Installs a controlled transaction interleave on `page`:
+ * Captures the current localStorage snapshot BEFORE another tab writes, and forces
+ * `page`'s Storage.prototype.getItem / key / length reads to return ONLY that frozen
+ * pre-interleave snapshot while allowing setItem writes to land directly in real localStorage.
+ * This deterministically reproduces the exact cross-tab read-modify-write overlap in real Chromium!
+ */
+async function freezeReadsForInterleave(page) {
+  await page.evaluate(() => {
+    const snap = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k !== null) snap[k] = localStorage.getItem(k);
+    }
+    const snapKeys = Object.keys(snap);
+    window.__interleaveOrigGetItem = Storage.prototype.getItem;
+    window.__interleaveOrigKey = Storage.prototype.key;
+    window.__interleaveOrigLength = Object.getOwnPropertyDescriptor(Storage.prototype, 'length');
+
+    Storage.prototype.getItem = function (k) {
+      if (this === window.localStorage) {
+        return Object.prototype.hasOwnProperty.call(snap, k) ? snap[k] : null;
+      }
+      return window.__interleaveOrigGetItem.call(this, k);
+    };
+    Storage.prototype.key = function (idx) {
+      if (this === window.localStorage) {
+        return snapKeys[idx] ?? null;
+      }
+      return window.__interleaveOrigKey.call(this, idx);
+    };
+    Object.defineProperty(Storage.prototype, 'length', {
+      configurable: true,
+      get() {
+        if (this === window.localStorage) return snapKeys.length;
+        return window.__interleaveOrigLength?.get?.call(this) ?? 0;
+      },
+    });
+  });
+}
+
+async function unfreezeReads(page) {
+  await page.evaluate(() => {
+    if (window.__interleaveOrigGetItem) {
+      Storage.prototype.getItem = window.__interleaveOrigGetItem;
+      delete window.__interleaveOrigGetItem;
+    }
+    if (window.__interleaveOrigKey) {
+      Storage.prototype.key = window.__interleaveOrigKey;
+      delete window.__interleaveOrigKey;
+    }
+    if (window.__interleaveOrigLength) {
+      Object.defineProperty(Storage.prototype, 'length', window.__interleaveOrigLength);
+      delete window.__interleaveOrigLength;
+    }
+  });
+}
+
+async function completeB6InUI(page) {
+  await page.getByRole('button', { name: /Open B6/i }).click();
+  await page.getByRole('slider', { name: /LED Light Intensity/i }).waitFor();
+  await setSliderValue(page.getByRole('slider', { name: /Dissolved CO/i }), 0.15);
+  await setSliderValue(page.getByRole('slider', { name: /Greenhouse Temperature/i }), 28);
+  await setSliderValue(page.getByRole('slider', { name: /LED Light Intensity/i }), 100);
+  await page.waitForTimeout(300);
+}
+
+async function completeB3InUI(page) {
+  await page.getByRole('button', { name: /Open B3/i }).click();
+  await page.getByRole('slider', { name: /External Seawater Salt Concentration/i }).waitFor();
+  await setSliderValue(page.getByRole('slider', { name: /External Seawater Salt Concentration/i }), 0);
+  await page.waitForTimeout(300);
+}
+
+async function completeB8InUI(page) {
+  await page.getByRole('button', { name: /Open B8/i }).click();
+  await page.getByRole('slider', { name: /Fan Airflow Speed/i }).waitFor();
+  await page.getByTestId('record-b8-reading').click();
+  await setSliderValue(page.getByRole('slider', { name: /Fan Airflow Speed/i }), 3.0);
+  await page.getByTestId('record-b8-reading').click();
+  await page.waitForTimeout(300);
+}
+
 async function runSuite() {
   const results = {};
   const browser = await chromium.launch({
@@ -52,7 +135,7 @@ async function runSuite() {
 
   try {
     // =========================================================================
-    // 1. B8 Transpiration Investigation + B6 Photosynthesis + Quest Route
+    // 1. B8 Transpiration Investigation (incl. duplicate/confounded rejection) + B6
     // =========================================================================
     {
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -70,85 +153,84 @@ async function runSuite() {
       await page.getByLabel(/Search IGCSE syllabus topics/i).fill('Transport in Plants');
       await page.getByRole('button', { name: /Launch B8/i }).click();
 
-      // Check B8 controls & chart & zero-credit before fair-test evidence
-      const airflowSlider = page.getByLabel(/Fan Airflow Speed/i);
-      const humiditySlider = page.getByLabel(/Relative Humidity/i);
-      const tempSlider = page.getByLabel(/BioDome Temperature/i);
-      const areaSlider = page.getByLabel(/Shoot Leaf Surface Area/i);
+      const airflowSlider = page.getByRole('slider', { name: /Fan Airflow Speed/i });
+      const humiditySlider = page.getByRole('slider', { name: /Relative Humidity/i });
       await airflowSlider.waitFor();
 
-      assert.equal(await page.getByLabel(/LED Light Intensity/i).count(), 0, 'B8 must not expose LED Light Intensity');
-      assert.equal(await page.getByLabel(/Dissolved CO/i).count(), 0, 'B8 must not expose Dissolved CO2');
+      assert.equal(await page.getByLabel(/LED Light Intensity/i).count(), 0);
+      assert.equal(await page.getByLabel(/Dissolved CO/i).count(), 0);
 
       const chartTitle = await page.getByTestId('live-chart-title').textContent();
       assert.match(chartTitle || '', /Water Uptake Rate \(mm³\/min\)/i);
 
-      // Reset & single reading -> still incomplete, 0 XP
+      // Duplicate identical readings must be rejected (0 XP)
       await page.getByRole('button', { name: /Reset apparatus controls/i }).click();
       await page.getByTestId('record-b8-reading').click();
-      const xpAfterOne = await page.getByTestId('hud-xp').textContent();
-      assert.equal(xpAfterOne?.trim(), '0 XP', 'Single B8 reading must award 0 XP');
+      await page.getByTestId('record-b8-reading').click();
+      assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '0 XP');
 
+      // Confounded reading (changing BOTH airflow AND humidity) must be rejected (0 XP)
+      await page.getByRole('button', { name: /Clear potometer readings/i }).click();
+      await page.getByTestId('record-b8-reading').click();
+      await setSliderValue(airflowSlider, 3.0);
+      await setSliderValue(humiditySlider, 30);
+      await page.getByTestId('record-b8-reading').click();
+      await page.waitForTimeout(200);
+      assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '0 XP');
+      assert.match((await page.getByTestId('lab-mission-banner').textContent()) || '', /more than one variable changed/i);
+
+      // Valid fair-test baseline -> higher airflow (consistent controls)
+      await page.getByRole('button', { name: /Reset apparatus controls/i }).click();
+      await page.getByTestId('record-b8-reading').click();
       const baselineRateText = await page.getByTestId('lab-telemetry-metrics').textContent();
-      const baseMatch = baselineRateText?.match(/(\d+\.\d+) mm³\/min/);
-      assert.ok(baseMatch, 'Baseline uptake rate with mm³/min units must be displayed');
-      const baseRate = parseFloat(baseMatch[1]);
+      const baseRate = parseFloat(baselineRateText.match(/(\d+\.\d+) mm³\/min/)[1]);
 
-      // Increase Fan Airflow while keeping humidity, temp, and leaf area constant
       await setSliderValue(airflowSlider, 3.0);
       await page.waitForTimeout(250);
-      const windyText = await page.getByTestId('lab-telemetry-metrics').textContent();
-      const windyMatch = windyText?.match(/(\d+\.\d+) mm³\/min/);
-      assert.ok(windyMatch);
-      const windyRate = parseFloat(windyMatch[1]);
+      const windyRate = parseFloat(
+        (await page.getByTestId('lab-telemetry-metrics').textContent()).match(/(\d+\.\d+) mm³\/min/)[1]
+      );
       assert.ok(windyRate > baseRate, `Higher wind (${windyRate}) must exceed baseline (${baseRate})`);
 
-      // Record comparison reading -> awards exact 120 XP and creates explicit completion record
       await page.getByTestId('record-b8-reading').click();
       await page.getByTestId('b8-evidence-record').waitFor();
-      await page.waitForTimeout(250);
-      const xpAfterValid = await page.getByTestId('hud-xp').textContent();
-      assert.equal(xpAfterValid?.trim(), '120 XP', 'First valid B8 record must award exactly 120 XP');
+      assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
 
-      // Reload page -> B8 evidence and 120 XP survive refresh
+      // Cold reload preserves B8 and 120 XP
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForSelector('[data-testid="hud-xp"]');
       assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
 
-      // Re-open B8 from the BioDome Quest route, verify higher humidity decreases uptake & replay adds 0 XP
+      // Higher humidity lowers uptake from BioDome quest route & replay adds 0 XP
       await page.getByRole('button', { name: /Open B8/i }).click();
-      await page.getByLabel(/Relative Humidity/i).waitFor();
+      await page.getByRole('slider', { name: /Relative Humidity/i }).waitFor();
       await page.getByRole('button', { name: /Clear potometer readings/i }).click();
       await setSliderValue(airflowSlider, 0.5);
       await setSliderValue(humiditySlider, 60);
       await page.getByTestId('record-b8-reading').click();
       await setSliderValue(humiditySlider, 85);
       await page.waitForTimeout(250);
-      const humidText = await page.getByTestId('lab-telemetry-metrics').textContent();
-      const humidMatch = humidText?.match(/(\d+\.\d+) mm³\/min/);
-      assert.ok(humidMatch);
-      const humidRate = parseFloat(humidMatch[1]);
+      const humidRate = parseFloat(
+        (await page.getByTestId('lab-telemetry-metrics').textContent()).match(/(\d+\.\d+) mm³\/min/)[1]
+      );
       assert.ok(humidRate < baseRate, `Higher humidity (${humidRate}) must decrease uptake below baseline (${baseRate})`);
       await page.getByTestId('record-b8-reading').click();
-      await page.waitForTimeout(250);
-      assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '120 XP', 'Repeat B8 must add 0 XP');
+      assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
       await page.getByRole('button', { name: /Exit Lab/i }).click();
 
-      // Re-run B6 and verify exact 55 & 73 bubbles/min calibration + single 120 XP reward (total 240 XP)
+      // B6 exact calibration: 55 bubbles/min at 30% light, 73 bubbles/min at 100% light
       await page.getByRole('button', { name: /Open B6/i }).click();
-      await page.getByLabel(/LED Light Intensity/i).waitFor();
-      await setSliderValue(page.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(page.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(page.getByLabel(/LED Light Intensity/i), 30);
+      await page.getByRole('slider', { name: /LED Light Intensity/i }).waitFor();
+      await setSliderValue(page.getByRole('slider', { name: /Dissolved CO/i }), 0.15);
+      await setSliderValue(page.getByRole('slider', { name: /Greenhouse Temperature/i }), 28);
+      await setSliderValue(page.getByRole('slider', { name: /LED Light Intensity/i }), 30);
       await page.waitForTimeout(250);
-      const b6At30 = await page.getByTestId('lab-telemetry-metrics').textContent();
-      assert.match(b6At30 || '', /55 bubbles\/min/);
-      await setSliderValue(page.getByLabel(/LED Light Intensity/i), 100);
+      assert.match((await page.getByTestId('lab-telemetry-metrics').textContent()) || '', /55 bubbles\/min/);
+      await setSliderValue(page.getByRole('slider', { name: /LED Light Intensity/i }), 100);
       await page.waitForTimeout(250);
-      const b6At100 = await page.getByTestId('lab-telemetry-metrics').textContent();
-      assert.match(b6At100 || '', /73 bubbles\/min/);
+      assert.match((await page.getByTestId('lab-telemetry-metrics').textContent()) || '', /73 bubbles\/min/);
       assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
-      assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+      assert.equal(pageErrors.length, 0);
 
       results.b8AndB6 = {
         pass: true,
@@ -163,7 +245,7 @@ async function runSuite() {
     }
 
     // =========================================================================
-    // 2. Multi-Tab Same-Origin Persistence, Storage Failure Retry & V1 Migration
+    // 2. Real Two-Tab Controlled Transaction Interleave, Retry & Open V1 Profile
     // =========================================================================
     {
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -172,76 +254,64 @@ async function runSuite() {
       tabA.setDefaultTimeout(12000);
       tabB.setDefaultTimeout(12000);
 
-      // 2a. B6 in Tab A + Audio mute in stale Tab B -> B6 and 120 XP preserved!
+      // 2a. Forced UI Overlap Order 1: Tab A freezes stale read -> Tab B commits B3 -> Tab A commits B6 -> Cold Tab C has BOTH & 240 XP!
       await seedStartedEmpty(tabA);
       await tabB.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
       await tabB.waitForSelector('[data-testid="hud-xp"]');
 
-      await tabA.getByRole('button', { name: /Open B6/i }).click();
-      await tabA.getByLabel(/LED Light Intensity/i).waitFor();
-      await setSliderValue(tabA.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(tabA.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(tabA.getByLabel(/LED Light Intensity/i), 100);
-      await tabA.waitForTimeout(300);
+      await freezeReadsForInterleave(tabA);
+      await completeB3InUI(tabB);
+      assert.equal((await tabB.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
+      await completeB6InUI(tabA);
+      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
+      await unfreezeReads(tabA);
 
+      // Cold third tab C directly from disk with NO further write
+      const tabC1 = await ctx.newPage();
+      await tabC1.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabC1.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal((await tabC1.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
+      await tabC1.close();
+
+      // 2b. Forced UI Overlap Order 2 (Reverse) WITH Verified B8 Evidence + B6 -> Cold Tab C retains B8 evidence + B6 + 240 XP!
+      await seedStartedEmpty(tabA);
+      await tabB.reload({ waitUntil: 'domcontentloaded' });
+      await tabB.waitForSelector('[data-testid="hud-xp"]');
+
+      await freezeReadsForInterleave(tabB);
+      await completeB8InUI(tabA);
+      await tabA.getByTestId('b8-evidence-record').waitFor();
+      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
+      await completeB6InUI(tabB);
+      await unfreezeReads(tabB);
+
+      const tabC2 = await ctx.newPage();
+      await tabC2.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabC2.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal((await tabC2.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
+      await tabC2.getByRole('button', { name: /Open B8/i }).click();
+      await tabC2.getByTestId('b8-evidence-record').waitFor();
+      await tabC2.getByTestId('lab-verified-badge').waitFor();
+      await tabC2.close();
+
+      // 2c. Forced UI Overlap: Concurrent Sound Toggle in stale Tab B while Tab A commits B6 -> Cold Tab C retains B6, 120 XP, and muted sound
+      await seedStartedEmpty(tabA);
+      await tabB.reload({ waitUntil: 'domcontentloaded' });
+      await tabB.waitForSelector('[data-testid="hud-xp"]');
+      await freezeReadsForInterleave(tabB);
+      await completeB6InUI(tabA);
       await tabB.getByRole('button', { name: /Mute audio/i }).click();
       await tabB.waitForTimeout(200);
-      await tabA.reload({ waitUntil: 'domcontentloaded' });
-      await tabB.reload({ waitUntil: 'domcontentloaded' });
-      await tabA.waitForSelector('[data-testid="hud-xp"]');
-      await tabB.waitForSelector('[data-testid="hud-xp"]');
-      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
-      assert.equal((await tabB.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
-      const soundPressedB = await tabB.getByRole('button', { name: /Unmute audio/i }).getAttribute('aria-pressed');
-      assert.equal(soundPressedB, 'true');
+      await unfreezeReads(tabB);
 
-      // 2b. Distinct results in Tab A (B6) & Tab B (B3) — Order A then B
-      await seedStartedEmpty(tabA);
-      await tabB.reload({ waitUntil: 'domcontentloaded' });
-      await tabB.waitForSelector('[data-testid="hud-xp"]');
-      await tabA.getByRole('button', { name: /Open B6/i }).click();
-      await tabA.getByLabel(/LED Light Intensity/i).waitFor();
-      await setSliderValue(tabA.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(tabA.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(tabA.getByLabel(/LED Light Intensity/i), 100);
-      await tabA.waitForTimeout(300);
+      const tabC3 = await ctx.newPage();
+      await tabC3.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabC3.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal((await tabC3.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
+      assert.equal(await tabC3.getByRole('button', { name: /Unmute audio/i }).getAttribute('aria-pressed'), 'true');
+      await tabC3.close();
 
-      await tabB.getByRole('button', { name: /Open B3/i }).click();
-      await tabB.getByLabel(/External Seawater Salt Concentration/i).waitFor();
-      await setSliderValue(tabB.getByLabel(/External Seawater Salt Concentration/i), 0);
-      await tabB.waitForTimeout(300);
-      await tabA.reload({ waitUntil: 'domcontentloaded' });
-      await tabA.waitForSelector('[data-testid="hud-xp"]');
-      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
-
-      // 2c. Distinct results — Reverse order B then A + Duplicate B6 adds 0
-      await seedStartedEmpty(tabA);
-      await tabB.reload({ waitUntil: 'domcontentloaded' });
-      await tabB.waitForSelector('[data-testid="hud-xp"]');
-      await tabB.getByRole('button', { name: /Open B3/i }).click();
-      await tabB.getByLabel(/External Seawater Salt Concentration/i).waitFor();
-      await setSliderValue(tabB.getByLabel(/External Seawater Salt Concentration/i), 0);
-      await tabB.waitForTimeout(300);
-
-      await tabA.getByRole('button', { name: /Open B6/i }).click();
-      await tabA.getByLabel(/LED Light Intensity/i).waitFor();
-      await setSliderValue(tabA.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(tabA.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(tabA.getByLabel(/LED Light Intensity/i), 100);
-      await tabA.waitForTimeout(300);
-      // Duplicate B6 in Tab B
-      await tabB.getByRole('button', { name: /Exit Lab/i }).click();
-      await tabB.getByRole('button', { name: /Open B6/i }).click();
-      await tabB.getByLabel(/LED Light Intensity/i).waitFor();
-      await setSliderValue(tabB.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(tabB.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(tabB.getByLabel(/LED Light Intensity/i), 100);
-      await tabB.waitForTimeout(300);
-      await tabA.reload({ waitUntil: 'domcontentloaded' });
-      await tabA.waitForSelector('[data-testid="hud-xp"]');
-      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
-
-      // 2d. Two forced storage failures + restore + Retry Save -> both survive, warning clears
+      // 2d. Browser Storage Failures + Multiple Pending Ops + Honest Durable XP + Repeated Retry!
       await seedStartedEmpty(tabA);
       await tabA.evaluate(() => {
         window.__origSetItem = Storage.prototype.setItem;
@@ -249,38 +319,47 @@ async function runSuite() {
           throw new DOMException('Simulated quota full', 'QuotaExceededError');
         };
       });
-      await tabA.getByRole('button', { name: /Open B6/i }).click();
-      await tabA.getByLabel(/LED Light Intensity/i).waitFor();
-      await setSliderValue(tabA.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(tabA.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(tabA.getByLabel(/LED Light Intensity/i), 100);
-      await tabA.waitForTimeout(250);
+      await completeB6InUI(tabA);
+      // Must NOT falsely show VERIFIED or 120 durable XP while storage write failed!
+      await tabA.getByTestId('lab-pending-badge').waitFor();
+      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '0 XP');
       await tabA.getByRole('button', { name: /Exit Lab/i }).click();
-      await tabA.getByRole('button', { name: /Open B3/i }).click();
-      await tabA.getByLabel(/External Seawater Salt Concentration/i).waitFor();
-      await setSliderValue(tabA.getByLabel(/External Seawater Salt Concentration/i), 0);
-      await tabA.waitForTimeout(250);
+
+      await completeB3InUI(tabA);
+      await tabA.getByTestId('lab-pending-badge').waitFor();
+      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '0 XP');
       await tabA.getByRole('button', { name: /Exit Lab/i }).click();
 
       const errBanner = tabA.getByTestId('storage-error-banner');
       await errBanner.waitFor();
       assert.match((await errBanner.textContent()) || '', /2 pending progress updates/i);
+      assert.match((await tabA.getByTestId('hud-pending-xp').textContent()) || '', /\+240 pending/i);
 
+      // Repeated retry while STILL failing -> warning & 0 durable XP remain honest!
+      await tabA.getByRole('button', { name: /Retry Save/i }).click();
+      await tabA.waitForTimeout(200);
+      assert.equal(await errBanner.count(), 1);
+      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '0 XP');
+
+      // Restore storage and Retry Save -> both flush durably to 240 XP & survive cold reload!
       await tabA.evaluate(() => {
         Storage.prototype.setItem = window.__origSetItem;
       });
       await tabA.getByRole('button', { name: /Retry Save/i }).click();
       await tabA.waitForTimeout(250);
-      assert.equal(await errBanner.count(), 0, 'Error banner must clear after successful retry');
-
-      await tabA.reload({ waitUntil: 'domcontentloaded' });
-      await tabA.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal(await errBanner.count(), 0);
       assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
 
-      // 2e. Historical v1 fixture verification (preserves XP + quest, marks B8 historical, +0 XP on real verification)
+      const tabC4 = await ctx.newPage();
+      await tabC4.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabC4.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal((await tabC4.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
+      await tabC4.close();
+
+      // 2e. Open Valid v1 Profile Compatibility + Cold Reload Without Repair Action
       await tabA.evaluate(
-        ([v1, v2]) => {
-          localStorage.removeItem(v2);
+        ([v1]) => {
+          localStorage.clear();
           localStorage.setItem(
             v1,
             JSON.stringify({
@@ -297,23 +376,40 @@ async function runSuite() {
             })
           );
         },
-        [V1_KEY, V2_KEY]
+        [V1_KEY]
       );
       await tabA.reload({ waitUntil: 'domcontentloaded' });
       await tabA.waitForSelector('[data-testid="hud-xp"]');
       assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '640 XP');
+
+      // Mute sound, verify v1 key still intact, verify B8 still historical, then verify B8 genuinely (+0 duplicate XP)
+      await tabA.getByRole('button', { name: /Mute audio/i }).click();
       await tabA.getByRole('button', { name: /Open B8/i }).click();
       await tabA.getByTestId('b8-historical-notice').waitFor();
       await tabA.getByTestId('record-b8-reading').click();
-      await setSliderValue(tabA.getByLabel(/Fan Airflow Speed/i), 3.0);
+      await setSliderValue(tabA.getByRole('slider', { name: /Fan Airflow Speed/i }), 3.0);
       await tabA.getByTestId('record-b8-reading').click();
       await tabA.getByTestId('lab-verified-badge').waitFor();
-      await tabA.reload({ waitUntil: 'domcontentloaded' });
-      await tabA.waitForSelector('[data-testid="hud-xp"]');
-      // Still exactly 640 XP (B6 isn't done yet, and B8 gave +0 duplicate XP)
-      assert.equal((await tabA.getByTestId('hud-xp').textContent())?.trim(), '640 XP');
+      await tabA.getByTestId('b8-evidence-record').waitFor();
 
-      results.multiTabAndPersistence = { pass: true };
+      const tabC5 = await ctx.newPage();
+      await tabC5.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabC5.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal((await tabC5.getByTestId('hud-xp').textContent())?.trim(), '640 XP');
+      assert.equal(await tabC5.getByRole('button', { name: /Unmute audio/i }).getAttribute('aria-pressed'), 'true');
+      const v1StillPresent = await tabC5.evaluate((k) => Boolean(localStorage.getItem(k)), V1_KEY);
+      assert.equal(v1StillPresent, true, 'Legacy v1 key must remain intact for open v1 compatibility');
+      await tabC5.close();
+
+      results.multiTabOverlapAndDurability = {
+        pass: true,
+        overlapB3B6ColdReloadXp: 240,
+        overlapB8B6ColdReloadXp: 240,
+        overlapSoundB6Preserved: true,
+        failedWriteHonestDurableXp: 0,
+        recoveredRetryXp: 240,
+        openV1ColdReloadXp: 640,
+      };
       await ctx.close();
     }
 
@@ -328,19 +424,15 @@ async function runSuite() {
       await page.evaluate(() => localStorage.clear());
       await page.reload({ waitUntil: 'domcontentloaded' });
 
-      // Title CTA auto-focused -> press Enter
       await page.waitForSelector('button:has-text("Launch Solara Isle Expedition")');
       await page.keyboard.press('Enter');
       await page.waitForSelector('[data-testid="hud-xp"]');
 
-      // Open Codex by keyboard shortcut 'c'
       await page.keyboard.press('c');
       await page.waitForSelector('#codex-search');
-      const focusedId = await page.evaluate(() => document.activeElement?.id);
-      assert.equal(focusedId, 'codex-search', 'Codex search must receive predictable initial focus');
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'codex-search');
 
       await page.keyboard.type('Transport in Plants');
-      // Tab until focused on Launch B8 button
       let landedOnB8 = false;
       for (let i = 0; i < 12; i++) {
         await page.keyboard.press('Tab');
@@ -350,36 +442,32 @@ async function runSuite() {
           break;
         }
       }
-      assert.ok(landedOnB8, 'Must reach Launch B8 Experiment button via Tab');
+      assert.ok(landedOnB8);
       await page.keyboard.press('Enter');
-      await page.getByLabel(/Fan Airflow Speed/i).waitFor();
+      await page.getByRole('slider', { name: /Fan Airflow Speed/i }).waitFor();
 
-      // Record baseline via keyboard focus
       await page.getByTestId('record-b8-reading').focus();
       await page.keyboard.press('Enter');
 
-      // Adjust Fan Airflow slider with real ArrowRight keyboard keys!
-      const af = page.getByLabel(/Fan Airflow Speed/i);
+      const af = page.getByRole('slider', { name: /Fan Airflow Speed/i });
       await af.focus();
       const valBefore = parseFloat(await af.inputValue());
       await page.keyboard.press('ArrowRight');
       await page.keyboard.press('ArrowRight');
       await page.keyboard.press('ArrowRight');
       const valAfter = parseFloat(await af.inputValue());
-      assert.ok(valAfter > valBefore, `ArrowRight must adjust slider (${valBefore} -> ${valAfter})`);
+      assert.ok(valAfter > valBefore);
 
-      // Record comparison via keyboard
       await page.getByTestId('record-b8-reading').focus();
       await page.keyboard.press('Enter');
       await page.getByTestId('b8-evidence-record').waitFor();
       assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
 
-      // Press Escape to return to Codex and verify focus returns predictably to Launch B8 button!
       await page.keyboard.press('Escape');
       await page.waitForSelector('#codex-search');
       await page.waitForTimeout(150);
       const returnLabel = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') || '');
-      assert.match(returnLabel, /Launch B8/i, `Focus should return to Launch B8 button (got: "${returnLabel}")`);
+      assert.match(returnLabel, /Launch B8/i);
 
       results.keyboardNavigation = { pass: true, sliderBefore: valBefore, sliderAfter: valAfter, returnFocus: returnLabel };
       await ctx.close();
@@ -394,7 +482,6 @@ async function runSuite() {
       page.setDefaultTimeout(12000);
       await seedStartedEmpty(page);
 
-      // Verify nav buttons have visible named labels at 390px (never counter-only!)
       const navSnapshot = await page.locator('header nav button').evaluateAll((els) =>
         els.map((el) => ({
           text: (el.innerText || '').trim(),
@@ -402,19 +489,17 @@ async function runSuite() {
         }))
       );
       const codexBtn = navSnapshot.find((b) => /Codex/i.test(b.aria || ''));
-      assert.ok(codexBtn && /Codex/i.test(codexBtn.text), `Codex button must expose visible name at 390px: ${JSON.stringify(navSnapshot)}`);
+      assert.ok(codexBtn && /Codex/i.test(codexBtn.text));
 
-      // Tap named Codex control, search B8, tap Launch B8
       await page.getByRole('button', { name: /IGCSE Codex/i }).tap();
       await page.getByLabel(/Search IGCSE syllabus topics/i).fill('Transport in Plants');
       await page.getByRole('button', { name: /Launch B8/i }).tap();
       await page.getByTestId('live-chart').waitFor();
 
-      // Scroll to Record Baseline, adjust airflow, record comparison, verify record & Exit
       const recordBtn = page.getByTestId('record-b8-reading');
       await recordBtn.scrollIntoViewIfNeeded();
       await recordBtn.tap();
-      const af = page.getByLabel(/Fan Airflow Speed/i);
+      const af = page.getByRole('slider', { name: /Fan Airflow Speed/i });
       await af.scrollIntoViewIfNeeded();
       await setSliderValue(af, 2.5);
       await recordBtn.scrollIntoViewIfNeeded();
@@ -422,8 +507,7 @@ async function runSuite() {
       await page.getByTestId('b8-evidence-record').scrollIntoViewIfNeeded();
       assert.ok(await page.getByTestId('b8-evidence-record').isVisible());
 
-      const exitBtn = page.getByRole('button', { name: /Exit Lab/i });
-      await exitBtn.tap();
+      await page.getByRole('button', { name: /Exit Lab/i }).tap();
       await page.waitForSelector('#codex-search');
 
       results.mobile390x844 = { pass: true, navSnapshot };
@@ -441,7 +525,6 @@ async function runSuite() {
       page.setDefaultTimeout(12000);
       await seedStartedEmpty(page);
 
-      // Synergy Nexus smoke test
       await page.getByRole('button', { name: /3D Synergy Nexus/i }).click();
       await page.getByText(/Cross-Discipline Bridges/i).waitFor();
       await page.getByRole('button', { name: /Evaporative Cooling Powers Tree Tops/i }).click();
@@ -450,13 +533,12 @@ async function runSuite() {
       await page.getByText(/Watch the 3D filament glow emerald/i).waitFor();
       await page.getByRole('button', { name: /Close Synergy Nexus/i }).click();
 
-      // Unrelated 3D Lab (C7 Titration) smoke test
       await page.getByRole('button', { name: /IGCSE Codex/i }).click();
       await page.getByLabel(/Search IGCSE syllabus topics/i).fill('Titration');
       await page.getByRole('button', { name: /Launch C7/i }).click();
       await setSliderValue(page.getByRole('slider', { name: /Volume of NaOH/i }), 25.0);
       await page.getByTestId('lab-verified-badge').waitFor();
-      assert.equal(errors.length, 0, `3D smoke errors: ${errors.join('; ')}`);
+      assert.equal(errors.length, 0);
 
       results.smoke3DNexusAndC7 = { pass: true, pageErrors: errors.length };
       await ctx.close();
@@ -484,32 +566,30 @@ async function runSuite() {
       await page.getByRole('button', { name: /Launch Solara Isle Expedition/i }).click();
       await page.getByTestId('island-2d-fallback').waitFor();
 
-      // Complete B8 in No-WebGL mode!
       await page.getByRole('button', { name: /IGCSE Codex/i }).tap();
       await page.getByLabel(/Search IGCSE syllabus topics/i).fill('B8');
       await page.getByRole('button', { name: /Launch B8/i }).tap();
       await page.getByTestId('fallback-b8-potometer').waitFor();
       await page.getByTestId('record-b8-reading').scrollIntoViewIfNeeded();
       await page.getByTestId('record-b8-reading').tap();
-      await setSliderValue(page.getByLabel(/Fan Airflow Speed/i), 3.0);
+      await setSliderValue(page.getByRole('slider', { name: /Fan Airflow Speed/i }), 3.0);
       await page.getByTestId('record-b8-reading').tap();
       await page.getByTestId('b8-evidence-record').waitFor();
       await page.getByRole('button', { name: /Exit Lab/i }).tap();
 
-      // Also verify B6 in No-WebGL mode!
       await page.getByLabel(/Search IGCSE syllabus topics/i).fill('B6');
       await page.getByRole('button', { name: /Launch B6/i }).tap();
       await page.getByTestId('fallback-b6-photosynthesis').waitFor();
-      await setSliderValue(page.getByLabel(/Dissolved CO/i), 0.15);
-      await setSliderValue(page.getByLabel(/Greenhouse Temperature/i), 28);
-      await setSliderValue(page.getByLabel(/LED Light Intensity/i), 100);
+      await setSliderValue(page.getByRole('slider', { name: /Dissolved CO/i }), 0.15);
+      await setSliderValue(page.getByRole('slider', { name: /Greenhouse Temperature/i }), 28);
+      await setSliderValue(page.getByRole('slider', { name: /LED Light Intensity/i }), 100);
       await page.waitForTimeout(200);
       assert.match((await page.getByTestId('lab-telemetry-metrics').textContent()) || '', /73 bubbles\/min/);
       await page.getByRole('button', { name: /Exit Lab/i }).tap();
       await page.getByRole('button', { name: /Close IGCSE Codex/i }).tap();
 
       assert.equal((await page.getByTestId('hud-xp').textContent())?.trim(), '240 XP');
-      assert.equal(errors.length, 0, `No-WebGL errors: ${errors.join('; ')}`);
+      assert.equal(errors.length, 0);
 
       results.noWebGLFallback = { pass: true, xpEarned: 240, pageErrors: errors.length };
       await noGlBrowser.close();
