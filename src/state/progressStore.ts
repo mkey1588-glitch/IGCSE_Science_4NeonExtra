@@ -723,7 +723,11 @@ export function readStoredV2FromStorage(storage: StorageLike | null): {
   readError: string | null;
 } {
   if (!storage) {
-    return { state: createEmptyStoredV2(0), migratedFromV1: false, readError: null };
+    return {
+      state: createEmptyStoredV2(0),
+      migratedFromV1: false,
+      readError: 'Browser storage is unavailable',
+    };
   }
   try {
     let acc = createEmptyStoredV2(0);
@@ -875,7 +879,9 @@ export class ProgressStoreController {
   }
 
   private writeDeltaRecords(res: MutationApplyResult): void {
-    if (!this.storage) return;
+    if (!this.storage) {
+      throw new Error('Browser storage is unavailable');
+    }
 
     // 1. Write evidence keys FIRST so verified lab events never exist without their evidence on disk
     for (const tid of res.updatedEvidenceTopicIds) {

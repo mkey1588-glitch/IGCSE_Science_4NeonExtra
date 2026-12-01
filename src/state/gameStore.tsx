@@ -16,6 +16,7 @@ import {
   ProgressStoreController,
   STORAGE_KEY_V1,
   STORAGE_KEY_V2,
+  StorageLike,
   StoredProgressV2,
   getTopicEvidenceStatus,
   projectToPlayerProgress,
@@ -68,12 +69,30 @@ interface GameContextValue {
 
 const GameContext = createContext<GameContextValue | null>(null);
 
-function getBrowserStorage(): Storage | null {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null;
-  } catch {
-    return null;
-  }
+function getBrowserStorage(): StorageLike | null {
+  if (typeof window === 'undefined') return null;
+  const resolveStorage = (): Storage => {
+    const ls = window.localStorage;
+    if (!ls) throw new Error('Browser storage is unavailable');
+    return ls;
+  };
+  return {
+    get length() {
+      return resolveStorage().length;
+    },
+    key(index: number) {
+      return resolveStorage().key(index);
+    },
+    getItem(key: string) {
+      return resolveStorage().getItem(key);
+    },
+    setItem(key: string, value: string) {
+      resolveStorage().setItem(key, value);
+    },
+    removeItem(key: string) {
+      resolveStorage().removeItem(key);
+    },
+  };
 }
 
 export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {

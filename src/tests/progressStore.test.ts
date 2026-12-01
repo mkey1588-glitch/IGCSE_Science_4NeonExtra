@@ -331,6 +331,17 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     const reloaded = projectToPlayerProgress(new ProgressStoreController(storage).getState());
     expect(reloaded.xp).toBe(240);
     expect(reloaded.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6']);
+
+    // Unavailable (null) storage never fakes durable XP and exposes explicit retry state
+    const unavailableCtrl = new ProgressStoreController(null);
+    expect(unavailableCtrl.getSaveStatus().state).toBe('error');
+    const unavailCommit = unavailableCtrl.commit({ type: 'complete-lab', topicId: 'B6', at: 900 });
+    expect(unavailCommit.ok).toBe(false);
+    expect(unavailCommit.xpAdded).toBe(0);
+    expect(unavailCommit.saveStatus.state).toBe('error');
+    expect(unavailCommit.saveStatus.pendingCount).toBe(1);
+    expect(unavailCommit.saveStatus.pendingXp).toBe(120);
+    expect(projectToPlayerProgress(unavailableCtrl.getState()).xp).toBe(0);
   });
 
   it('maintains compatibility with an open valid v1 profile, keeps legacy B8 historical until verified, and awards B8 at most once on cold reload', () => {
