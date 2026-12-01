@@ -12,6 +12,7 @@ import { QUESTS, QUEST_MAP } from '../data/quests';
 import { SYNERGY_BRIDGES } from '../data/synergies';
 import { soundEngine } from '../audio/soundEngine';
 import {
+  KEY_PREFIX,
   ProgressStoreController,
   STORAGE_KEY_V1,
   STORAGE_KEY_V2,
@@ -50,6 +51,7 @@ interface GameContextValue {
     ok: boolean;
     xpAdded: number;
     verifiedLegacyUpgrade: boolean;
+    queuedForRetry: boolean;
     rejectedReason?: string;
   };
   masterTopic: (topicId: string) => void;
@@ -82,6 +84,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const [storedV2, setStoredV2] = useState<StoredProgressV2>(() => controllerRef.current!.getState());
   const [saveStatus, setSaveStatus] = useState<SaveStatus>(() => controllerRef.current!.getSaveStatus());
+  const [sessionStarted, setSessionStarted] = useState<boolean>(false);
   const [viewMode, setViewModeState] = useState<GameViewMode>('island');
   const [activeLabTopicId, setActiveLabTopicId] = useState<string | null>(null);
   const [labReturnView, setLabReturnView] = useState<GameViewMode>('island');
@@ -92,7 +95,13 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
   const [lastSaveAnnouncement, setLastSaveAnnouncement] = useState<string>('');
 
-  const progress = useMemo(() => projectToPlayerProgress(storedV2), [storedV2]);
+  const progress = useMemo<PlayerProgress>(() => {
+    const projected = projectToPlayerProgress(storedV2);
+    return {
+      ...projected,
+      started: projected.started || sessionStarted,
+    };
+  }, [storedV2, sessionStarted]);
 
   useEffect(() => {
     soundEngine.setEnabled(progress.soundEnabled);
@@ -109,10 +118,15 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  // Sync live updates across same-origin tabs via StorageEvent
+  // Sync live updates across same-origin tabs on ANY per-key v2 write or legacy key update
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY_V2 || e.key === STORAGE_KEY_V1 || e.key === null) {
+      if (
+        e.key === null ||
+        e.key === STORAGE_KEY_V2 ||
+        e.key === STORAGE_KEY_V1 ||
+        e.key.startsWith(KEY_PREFIX)
+      ) {
         const synced = controllerRef.current!.syncFromStorage();
         setStoredV2(synced);
         setSaveStatus(controllerRef.current!.getSaveStatus());
@@ -132,7 +146,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
             soundEngine.playSynergyForge();
             pushToast(
               `Crisis Resolved: ${q.title}`,
-              `+${q.xpReward} XP • Solara Isle Sustainability Rising!`,
+              `+${q.xpReward} XP saved • Solara Isle Sustainability Rising!`,
               'emerald'
             );
           }
@@ -148,18 +162,22 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setSaveStatus(res.saveStatus);
     if (res.ok) {
       soundEngine.playSuccess();
+      const xpNote = res.xpAdded > 0 ? ` (+${res.xpAdded} XP durably saved)` : '';
       const msg =
         res.flushedCount > 0
-          ? `Saved ${res.flushedCount} pending update${res.flushedCount === 1 ? '' : 's'} to browser storage.`
+          ? `Saved ${res.flushedCount} pending update${res.flushedCount === 1 ? '' : 's'} to browser storage${xpNote}.`
           : 'Progress saved to browser storage.';
       setLastSaveAnnouncement(msg);
       pushToast('Progress Saved', msg, 'emerald');
+      announceNewlyCompletedQuests(res.addedEventIds);
     } else {
       soundEngine.playError();
-      setLastSaveAnnouncement(res.saveStatus.message ?? 'Save retry failed.');
+      const msg = res.saveStatus.message ?? 'Save retry failed — storage still unavailable.';
+      setLastSaveAnnouncement(msg);
+      pushToast('Save Still Pending', msg, 'amber');
     }
     return res.ok;
-  }, [pushToast]);
+  }, [pushToast, announceNewlyCompletedQuests]);
 
   const setViewMode = useCallback((mode: GameViewMode) => {
     soundEngine.playClick();
@@ -172,6 +190,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const startGame = useCallback(() => {
     soundEngine.startAmbient();
     soundEngine.playSuccess();
+    setSessionStarted(true);
     const res = controllerRef.current!.commit({ type: 'start-game', at: Date.now() });
     setStoredV2(res.state);
     setSaveStatus(res.saveStatus);
@@ -252,26 +271,37 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ok: false,
           xpAdded: 0,
           verifiedLegacyUpgrade: false,
+          queuedForRetry: false,
           rejectedReason: res.rejectedReason,
+        };
+      }
+
+      if (!res.ok) {
+        // Do NOT falsely acknowledge as durably verified/saved when storage write failed!
+        soundEngine.playError();
+        const msg =
+          res.saveStatus.message ??
+          `Could not save ${topicId} to browser storage. Click Retry Save once storage is available.`;
+        setLastSaveAnnouncement(msg);
+        pushToast(`Save Pending (${topicId})`, 'Storage unavailable — queued for Retry Save.', 'amber');
+        return {
+          ok: false,
+          xpAdded: 0,
+          verifiedLegacyUpgrade: false,
+          queuedForRetry: true,
         };
       }
 
       if (res.xpAdded > 0) {
         soundEngine.playSuccess();
-        const savedText = res.ok
-          ? `+${res.xpAdded} XP saved • Verified ${topicId} evidence logged.`
-          : `+${res.xpAdded} XP earned (save pending retry).`;
+        const savedText = `+${res.xpAdded} XP saved • Verified ${topicId} evidence logged.`;
         setLastSaveAnnouncement(savedText);
         pushToast(`Experiment Verified (${topicId})`, savedText, 'emerald');
       } else if (res.verifiedLegacyUpgrade) {
         soundEngine.playSuccess();
-        const msg = res.ok
-          ? `Verified genuine ${topicId} evidence (historical XP retained, +0 XP).`
-          : `Verified genuine ${topicId} evidence (save pending retry, +0 XP).`;
+        const msg = `Verified genuine ${topicId} evidence (historical XP retained, +0 XP).`;
         setLastSaveAnnouncement(msg);
         pushToast(`Evidence Verified (${topicId})`, msg, 'cyan');
-      } else if (!res.ok) {
-        setLastSaveAnnouncement(res.saveStatus.message ?? 'Save pending retry.');
       }
 
       announceNewlyCompletedQuests(res.addedEventIds);
@@ -279,6 +309,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ok: true,
         xpAdded: res.xpAdded,
         verifiedLegacyUpgrade: res.verifiedLegacyUpgrade,
+        queuedForRetry: false,
       };
     },
     [pushToast, announceNewlyCompletedQuests]
@@ -293,11 +324,16 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
       setStoredV2(res.state);
       setSaveStatus(res.saveStatus);
+      if (!res.ok) {
+        soundEngine.playError();
+        const msg = res.saveStatus.message ?? `Mastery ${topicId} queued — click Retry Save.`;
+        setLastSaveAnnouncement(msg);
+        pushToast(`Save Pending (${topicId})`, 'Mastery queued — click Retry Save.', 'amber');
+        return;
+      }
       if (res.xpAdded > 0) {
         soundEngine.playSuccess();
-        const msg = res.ok
-          ? `+100 XP saved • IGCSE Objective ${topicId} mastered.`
-          : '+100 XP earned (save pending retry).';
+        const msg = `+100 XP saved • IGCSE Objective ${topicId} mastered.`;
         setLastSaveAnnouncement(msg);
         pushToast(`IGCSE Objective Mastered (${topicId})`, msg, 'cyan');
       }
@@ -316,11 +352,16 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
       setStoredV2(res.state);
       setSaveStatus(res.saveStatus);
+      if (!res.ok) {
+        soundEngine.playError();
+        const msg = res.saveStatus.message ?? 'Synergy queued — click Retry Save.';
+        setLastSaveAnnouncement(msg);
+        pushToast('Save Pending (Synergy)', 'Storage unavailable — queued for Retry Save.', 'amber');
+        return;
+      }
       if (res.xpAdded > 0) {
         soundEngine.playSynergyForge();
-        const msg = res.ok
-          ? `+${res.xpAdded} XP saved • Cross-disciplinary Synergy Bridge forged.`
-          : `+${res.xpAdded} XP earned (save pending retry).`;
+        const msg = `+${res.xpAdded} XP saved • Cross-disciplinary Synergy Bridge forged.`;
         setLastSaveAnnouncement(msg);
         pushToast('Synergy Bridge Forged!', msg, 'violet');
       }
@@ -352,11 +393,14 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setSaveStatus(res.saveStatus);
     if (res.ok) {
       setLastSaveAnnouncement(nextSound ? 'Audio enabled and saved.' : 'Audio muted and saved.');
+    } else {
+      setLastSaveAnnouncement(res.saveStatus.message ?? 'Audio preference queued for retry.');
     }
   }, [progress.soundEnabled]);
 
   const resetProgress = useCallback(() => {
     const fresh = controllerRef.current!.reset();
+    setSessionStarted(true);
     setStoredV2(fresh);
     setSaveStatus(controllerRef.current!.getSaveStatus());
     setLastSaveAnnouncement('Progress reset.');
