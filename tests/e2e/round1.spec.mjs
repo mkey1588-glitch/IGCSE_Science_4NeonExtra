@@ -595,6 +595,164 @@ async function runSuite() {
       await noGlBrowser.close();
     }
 
+    // =========================================================================
+    // 7. Round 1.2 — Durable Intentional Reset Across Tabs, Reloads & Recovery
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const errors = [];
+      const readDiskSummary = async (page) =>
+        page.evaluate(() => {
+          const eventIds = [];
+          const evidenceIds = [];
+          let resetEpoch = 0;
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (!k) continue;
+            if (k === 'solara-isle:v2:reset') {
+              try {
+                resetEpoch = JSON.parse(localStorage.getItem(k) || '{}').epoch || 0;
+              } catch {}
+            } else if (/^solara-isle:v2:(?:e\d+:)?ev:/.test(k)) {
+              eventIds.push(k.replace(/^solara-isle:v2:(?:e\d+:)?ev:/, ''));
+            } else if (/^solara-isle:v2:(?:e\d+:)?evidence:/.test(k)) {
+              evidenceIds.push(k.replace(/^solara-isle:v2:(?:e\d+:)?evidence:/, ''));
+            }
+          }
+          const xpText = document.querySelector('[data-testid="hud-xp"]')?.textContent?.trim() || '';
+          return {
+            xpText,
+            resetEpoch,
+            eventIds: eventIds.sort(),
+            evidenceIds: evidenceIds.sort(),
+          };
+        });
+
+      const tabA = await ctx.newPage();
+      tabA.on('pageerror', (e) => errors.push(e.message));
+      tabA.setDefaultTimeout(12000);
+
+      await tabA.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabA.evaluate(() => localStorage.clear());
+      await tabA.reload({ waitUntil: 'domcontentloaded' });
+
+      // 7a. Complete B3 (0 salt), B6 (28°C, 0.15% CO2, 100% LED), B8 (0.5 -> 3.0 m/s) => 810 XP + q1
+      await tabA.getByRole('button', { name: /Launch Solara Isle Expedition/i }).click();
+      await tabA.waitForSelector('[data-testid="hud-xp"]');
+
+      await completeB3InUI(tabA);
+      await tabA.getByRole('button', { name: /Exit Lab/i }).click();
+      await completeB6InUI(tabA);
+      await tabA.getByRole('button', { name: /Exit Lab/i }).click();
+      await completeB8InUI(tabA);
+      await tabA.getByTestId('b8-evidence-record').waitFor();
+      await tabA.getByRole('button', { name: /Exit Lab/i }).click();
+
+      const beforeReset = await readDiskSummary(tabA);
+      assert.equal(beforeReset.xpText, '810 XP');
+      assert.deepEqual(beforeReset.eventIds, ['lab:B3', 'lab:B6', 'lab:B8', 'quest:q1']);
+      assert.deepEqual(beforeReset.evidenceIds, ['B8']);
+
+      // 7b. Open Tab B to the same 810 XP profile
+      const tabB = await ctx.newPage();
+      tabB.on('pageerror', (e) => errors.push(e.message));
+      tabB.setDefaultTimeout(12000);
+      await tabB.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabB.waitForSelector('[data-testid="hud-xp"]');
+      assert.equal((await tabB.getByTestId('hud-xp').textContent())?.trim(), '810 XP');
+
+      // 7c. Reset progress in Tab A and confirm -> 0 XP and no lab/evidence/quest keys on disk
+      tabA.once('dialog', (d) => d.accept());
+      await tabA.getByRole('button', { name: /Reset progress/i }).click();
+      await tabA.waitForTimeout(300);
+      const afterResetTabA = await readDiskSummary(tabA);
+      assert.equal(afterResetTabA.xpText, '0 XP');
+      assert.equal(afterResetTabA.resetEpoch, 1);
+      assert.deepEqual(afterResetTabA.eventIds, []);
+      assert.deepEqual(afterResetTabA.evidenceIds, []);
+
+      // 7d. Keep Tab B open and use ONLY its sound toggle -> cold Tab C must remain 0 XP, no q1, no B8 evidence
+      await tabB.getByRole('button', { name: /Mute audio|Unmute audio/i }).click();
+      await tabB.waitForTimeout(300);
+
+      const tabC = await ctx.newPage();
+      tabC.on('pageerror', (e) => errors.push(e.message));
+      tabC.setDefaultTimeout(12000);
+      await tabC.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
+      await tabC.waitForSelector('[data-testid="hud-xp"]');
+      const coldAfterStaleSound = await readDiskSummary(tabC);
+      assert.equal(coldAfterStaleSound.xpText, '0 XP');
+      assert.equal(coldAfterStaleSound.resetEpoch, 1);
+      assert.deepEqual(coldAfterStaleSound.eventIds, []);
+      assert.deepEqual(coldAfterStaleSound.evidenceIds, []);
+      assert.equal(await tabC.getByRole('button', { name: /Unmute audio/i }).getAttribute('aria-pressed'), 'true');
+
+      // 7e. Reload Tab C and toggle preference again -> cleared profile stays clear
+      await tabC.reload({ waitUntil: 'domcontentloaded' });
+      await tabC.waitForSelector('[data-testid="hud-xp"]');
+      await tabC.getByRole('button', { name: /Unmute audio/i }).click();
+      await tabC.waitForTimeout(250);
+      await tabC.reload({ waitUntil: 'domcontentloaded' });
+      await tabC.waitForSelector('[data-testid="hud-xp"]');
+      const afterSecondPrefReload = await readDiskSummary(tabC);
+      assert.equal(afterSecondPrefReload.xpText, '0 XP');
+      assert.deepEqual(afterSecondPrefReload.eventIds, []);
+      assert.deepEqual(afterSecondPrefReload.evidenceIds, []);
+
+      // 7f. Legitimate post-reset lab (B6) earns 120 XP once; repeat adds 0 XP; old B3/B8/q1 stay cleared
+      await completeB6InUI(tabC);
+      await tabC.getByRole('button', { name: /Exit Lab/i }).click();
+      assert.equal((await tabC.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
+      await completeB6InUI(tabC);
+      await tabC.getByRole('button', { name: /Exit Lab/i }).click();
+      await tabC.reload({ waitUntil: 'domcontentloaded' });
+      await tabC.waitForSelector('[data-testid="hud-xp"]');
+      const afterPostResetB6 = await readDiskSummary(tabC);
+      assert.equal(afterPostResetB6.xpText, '120 XP');
+      assert.deepEqual(afterPostResetB6.eventIds, ['lab:B6']);
+      assert.deepEqual(afterPostResetB6.evidenceIds, []);
+
+      // 7g. Failed reset when storage is unavailable stays honest (120 XP retained + Retry Save), then clears durably on recovery
+      await tabC.evaluate(() => {
+        window.__origResetSetItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function () {
+          throw new DOMException('Simulated quota full on reset', 'QuotaExceededError');
+        };
+      });
+      tabC.once('dialog', (d) => d.accept());
+      await tabC.getByRole('button', { name: /Reset progress/i }).click();
+      await tabC.waitForTimeout(250);
+      await tabC.getByTestId('storage-error-banner').waitFor();
+      assert.equal((await tabC.getByTestId('hud-xp').textContent())?.trim(), '120 XP');
+
+      await tabC.evaluate(() => {
+        Storage.prototype.setItem = window.__origResetSetItem;
+      });
+      await tabC.getByRole('button', { name: /Retry Save/i }).click();
+      await tabC.waitForTimeout(300);
+      assert.equal(await tabC.getByTestId('storage-error-banner').count(), 0);
+      await tabC.reload({ waitUntil: 'domcontentloaded' });
+      await tabC.waitForSelector('[data-testid="hud-xp"]');
+      const afterRecoveredReset = await readDiskSummary(tabC);
+      assert.equal(afterRecoveredReset.xpText, '0 XP');
+      assert.equal(afterRecoveredReset.resetEpoch, 2);
+      assert.deepEqual(afterRecoveredReset.eventIds, []);
+      assert.deepEqual(afterRecoveredReset.evidenceIds, []);
+
+      assert.equal(errors.length, 0);
+      results.durableResetAcrossTabs = {
+        pass: true,
+        beforeResetXp: beforeReset.xpText,
+        afterResetXp: afterResetTabA.xpText,
+        coldAfterStaleSoundXp: coldAfterStaleSound.xpText,
+        coldAfterStaleSoundEvents: coldAfterStaleSound.eventIds,
+        postResetB6Xp: afterPostResetB6.xpText,
+        recoveredFailedResetXp: afterRecoveredReset.xpText,
+        pageErrors: errors.length,
+      };
+      await ctx.close();
+    }
+
     console.log(JSON.stringify({ target: TARGET_URL, allPassed: true, results }, null, 2));
   } finally {
     await browser.close();

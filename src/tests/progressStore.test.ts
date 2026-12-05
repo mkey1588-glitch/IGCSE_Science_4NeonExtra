@@ -404,4 +404,323 @@ describe('Durable Event-Sourced Multi-Tab Progress Store', () => {
     expect(proj.completedQuestIds).toContain('q6');
     expect(proj.soundEnabled).toBe(false);
   });
+
+  // =========================================================================
+  // Round 1.2 — Durable Intentional Reset Across Tabs, Pending Retries & Legacy
+  // =========================================================================
+
+  it('keeps an intentional reset durable when a stale tab toggles sound (live and frozen reads) and across reload + further preference changes', () => {
+    const shared = new MockStorage();
+    const ctrlA = new ProgressStoreController(shared);
+    ctrlA.commit({ type: 'start-game', at: 100 });
+    ctrlA.commit({ type: 'complete-lab', topicId: 'B3', at: 200 });
+    ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 300 });
+    ctrlA.commit({ type: 'complete-lab', topicId: 'B8', evidence: makeValidB8Evidence(), at: 400 });
+
+    const before = projectToPlayerProgress(ctrlA.getState());
+    expect(before.xp).toBe(810);
+    expect(before.completedQuestIds).toEqual(['q1']);
+    expect(before.verifiedLabTopicIds.sort()).toEqual(['B3', 'B6', 'B8']);
+    expect(before.evidenceByTopic['B8']?.variedFactor).toBe('airflow');
+
+    // Open stale tab B (live) and stale tab B2 (with frozen pre-reset reads)
+    const ctrlB = new ProgressStoreController(shared);
+    const frozenB2Snap = new Map<string, string>();
+    for (const k of [
+      'solara-isle:v2:ev:lab:B3',
+      'solara-isle:v2:ev:lab:B6',
+      'solara-isle:v2:ev:lab:B8',
+      'solara-isle:v2:ev:quest:q1',
+      'solara-isle:v2:evidence:B8',
+      'solara-isle:v2:pref:started',
+      'solara-isle:v2:pref:activeQuestId',
+    ]) {
+      const v = shared.getItem(k);
+      if (v !== null) frozenB2Snap.set(k, v);
+    }
+    const frozenB2Storage: StorageLike = {
+      getItem: (k) => frozenB2Snap.get(k) ?? null,
+      setItem: (k, v) => shared.setItem(k, v),
+      removeItem: (k) => shared.removeItem(k),
+    };
+    const ctrlB2 = new ProgressStoreController(frozenB2Storage);
+    expect(projectToPlayerProgress(ctrlB.getState()).xp).toBe(810);
+
+    // Tab A performs intentional reset
+    const resetRes = ctrlA.reset(1000);
+    expect(projectToPlayerProgress(ctrlA.getState()).xp).toBe(0);
+    expect(Object.keys(ctrlA.getState().events)).toEqual([]);
+    expect(ctrlA.getState().evidenceByTopic['B8']).toBeUndefined();
+    expect(resetRes).toBeDefined();
+
+    // Stale Tab B toggles ONLY sound (without having received StorageEvent first)
+    const soundRes = ctrlB.commit({ type: 'set-sound', enabled: false, at: 1100 });
+    expect(soundRes.ok).toBe(true);
+    expect(projectToPlayerProgress(ctrlB.getState()).xp).toBe(0);
+
+    // Cold third tab C reads directly from disk: must remain 0 XP, no q1, no labs, no B8 evidence, muted sound
+    const coldC1 = new ProgressStoreController(shared);
+    const projC1 = projectToPlayerProgress(coldC1.getState());
+    expect(projC1.xp).toBe(0);
+    expect(projC1.completedQuestIds).toEqual([]);
+    expect(projC1.completedLabTopicIds).toEqual([]);
+    expect(projC1.verifiedLabTopicIds).toEqual([]);
+    expect(projC1.evidenceByTopic['B8']).toBeUndefined();
+    expect(projC1.soundEnabled).toBe(false);
+    expect(projC1.activeQuestId).toBe('q1');
+
+    // Even if a second stale tab B2 executes a pref toggle with pre-reset cached state + frozen read, cold reload stays clear
+    ctrlB2.commit({ type: 'set-sound', enabled: true, at: 1200 });
+    const coldC2 = new ProgressStoreController(shared);
+    const projC2 = projectToPlayerProgress(coldC2.getState());
+    expect(projC2.xp).toBe(0);
+    expect(projC2.completedQuestIds).toEqual([]);
+    expect(projC2.completedLabTopicIds).toEqual([]);
+    expect(projC2.evidenceByTopic['B8']).toBeUndefined();
+    expect(projC2.soundEnabled).toBe(true);
+  });
+
+  it('drops pre-reset pending retries in both orderings around a legitimate post-reset lab and awards post-reset credit once', () => {
+    // Ordering 1: Reset -> late retry of pre-reset pending B3 -> legitimate post-reset B6 + duplicate B6 attempt
+    {
+      const shared = new MockStorage();
+      const ctrlA = new ProgressStoreController(shared);
+      ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 100 });
+      ctrlA.commit({ type: 'complete-lab', topicId: 'B8', evidence: makeValidB8Evidence(), at: 200 });
+
+      // Tab B fails to save B3 BEFORE reset
+      let failB = true;
+      const failWrapperB: StorageLike = {
+        getItem: (k) => shared.getItem(k),
+        setItem: (k, v) => {
+          if (failB) throw new Error('QuotaExceededError');
+          shared.setItem(k, v);
+        },
+        removeItem: (k) => {
+          if (failB) throw new Error('QuotaExceededError');
+          shared.removeItem(k);
+        },
+      };
+      const ctrlB = new ProgressStoreController(failWrapperB);
+      const pendingPreReset = ctrlB.commit({ type: 'complete-lab', topicId: 'B3', at: 300 });
+      expect(pendingPreReset.ok).toBe(false);
+      expect(pendingPreReset.saveStatus.pendingCount).toBe(1);
+
+      // Tab A resets durably
+      ctrlA.reset(1000);
+      expect(projectToPlayerProgress(new ProgressStoreController(shared).getState()).xp).toBe(0);
+
+      // Storage recovers in Tab B and stale pre-reset B3 is retried late -> MUST be discarded!
+      failB = false;
+      const lateRetry = ctrlB.retrySave();
+      expect(lateRetry.ok).toBe(true);
+      expect(projectToPlayerProgress(ctrlB.getState()).xp).toBe(0);
+      expect(projectToPlayerProgress(new ProgressStoreController(shared).getState()).xp).toBe(0);
+
+      // Legitimate post-reset lab B6 earns 120 XP once
+      const postB6 = ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 1100 });
+      expect(postB6.ok).toBe(true);
+      expect(postB6.xpAdded).toBe(120);
+
+      // Duplicate same-reward B6 attempt adds 0 XP (from both A and B)
+      const dupA = ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 1150 });
+      expect(dupA.ok).toBe(true);
+      expect(dupA.xpAdded).toBe(0);
+      const dupB = ctrlB.commit({ type: 'complete-lab', topicId: 'B6', at: 1150 });
+      expect(dupB.ok).toBe(true);
+      expect(dupB.xpAdded).toBe(0);
+
+      const cold = projectToPlayerProgress(new ProgressStoreController(shared).getState());
+      expect(cold.xp).toBe(120);
+      expect(cold.verifiedLabTopicIds).toEqual(['B6']);
+      expect(cold.completedQuestIds).toEqual([]);
+      expect(cold.evidenceByTopic['B8']).toBeUndefined();
+    }
+
+    // Ordering 2: Reset -> legitimate post-reset B6 -> late retry of pre-reset pending B3 + frozen stale B6/B8 write
+    {
+      const shared = new MockStorage();
+      const ctrlA = new ProgressStoreController(shared);
+      ctrlA.commit({ type: 'complete-lab', topicId: 'B3', at: 100 });
+      ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 200 });
+      ctrlA.commit({ type: 'complete-lab', topicId: 'B8', evidence: makeValidB8Evidence(), at: 300 });
+      expect(projectToPlayerProgress(ctrlA.getState()).xp).toBe(810);
+
+      let failB = true;
+      const failWrapperB: StorageLike = {
+        getItem: (k) => shared.getItem(k),
+        setItem: (k, v) => {
+          if (failB) throw new Error('QuotaExceededError');
+          shared.setItem(k, v);
+        },
+        removeItem: (k) => {
+          if (failB) throw new Error('QuotaExceededError');
+          shared.removeItem(k);
+        },
+      };
+      const ctrlB = new ProgressStoreController(failWrapperB);
+      expect(ctrlB.commit({ type: 'complete-lab', topicId: 'C7', at: 400 }).ok).toBe(false);
+
+      // Also keep a frozen-read stale controller C from pre-reset epoch 0
+      const frozenSnap = new Map<string, string>();
+      const snapshotKeys = [
+        'solara-isle:v2:ev:lab:B3',
+        'solara-isle:v2:ev:lab:B6',
+        'solara-isle:v2:ev:lab:B8',
+        'solara-isle:v2:ev:quest:q1',
+        'solara-isle:v2:evidence:B8',
+      ];
+      for (const k of snapshotKeys) {
+        const v = shared.getItem(k);
+        if (v !== null) frozenSnap.set(k, v);
+      }
+      const frozenStorage: StorageLike = {
+        getItem: (k) => frozenSnap.get(k) ?? null,
+        setItem: (k, v) => shared.setItem(k, v),
+        removeItem: (k) => shared.removeItem(k),
+      };
+      const ctrlFrozen = new ProgressStoreController(frozenStorage);
+
+      // Tab A resets durably, THEN earns legitimate post-reset B6 (120 XP)
+      ctrlA.reset(1000);
+      const postB6 = ctrlA.commit({ type: 'complete-lab', topicId: 'B6', at: 1100 });
+      expect(postB6.ok).toBe(true);
+      expect(postB6.xpAdded).toBe(120);
+
+      // Now Tab B recovers and retries stale pre-reset C7, AND frozen Tab C writes stale pre-reset C1
+      failB = false;
+      const lateRetry = ctrlB.retrySave();
+      expect(lateRetry.ok).toBe(true);
+      ctrlFrozen.commit({ type: 'complete-lab', topicId: 'C1', at: 1200 });
+
+      // Cold reload MUST retain ONLY legitimate post-reset B6 (120 XP) — never resurrect B3/B8/q1/C7/C1 and never clobber post-reset B6!
+      const cold = projectToPlayerProgress(new ProgressStoreController(shared).getState());
+      expect(cold.xp).toBe(120);
+      expect(cold.verifiedLabTopicIds).toEqual(['B6']);
+      expect(cold.completedLabTopicIds).toEqual(['B6']);
+      expect(cold.completedQuestIds).toEqual([]);
+      expect(cold.evidenceByTopic['B8']).toBeUndefined();
+    }
+  });
+
+  it('keeps legacy v1 readable without reset, blocks legacy v1 resurrection after a confirmed reset, and lets post-reset B8 earn 120 XP once', () => {
+    const shared = new MockStorage();
+    const v1Fixture = {
+      started: true,
+      xp: 640,
+      completedLabTopicIds: ['B3', 'B8'],
+      masteredTopicIds: [],
+      forgedSynergyIds: [],
+      completedQuestIds: ['q6'],
+      activeQuestId: 'q1',
+      visitedDistrictIds: ['biodome'],
+      soundEnabled: true,
+      showExtendedOnly: false,
+    };
+    shared.setItem(STORAGE_KEY_V1, JSON.stringify(v1Fixture));
+
+    // Without reset: legacy v1 is readable with 640 XP and historical B8
+    const beforeReset = new ProgressStoreController(shared);
+    expect(projectToPlayerProgress(beforeReset.getState()).xp).toBe(640);
+    expect(getTopicEvidenceStatus(beforeReset.getState(), 'B8')).toBe('historical-v1');
+
+    // Confirmed reset clears legacy v1 durably
+    beforeReset.reset(1000);
+    expect(projectToPlayerProgress(beforeReset.getState()).xp).toBe(0);
+    expect(getTopicEvidenceStatus(beforeReset.getState(), 'B8')).toBe('incomplete');
+    expect(shared.getItem(STORAGE_KEY_V1)).toBeNull();
+
+    // Even if an open legacy v1 tab writes the old v1 snapshot back to storage, reset boundary keeps profile clear!
+    shared.setItem(STORAGE_KEY_V1, JSON.stringify(v1Fixture));
+    const coldAfterStaleV1 = new ProgressStoreController(shared);
+    const projCleared = projectToPlayerProgress(coldAfterStaleV1.getState());
+    expect(projCleared.xp).toBe(0);
+    expect(projCleared.completedLabTopicIds).toEqual([]);
+    expect(projCleared.completedQuestIds).toEqual([]);
+    expect(getTopicEvidenceStatus(coldAfterStaleV1.getState(), 'B8')).toBe('incomplete');
+
+    // Legitimate post-reset B8 now earns 120 XP once with genuine potometer evidence
+    const postB8 = coldAfterStaleV1.commit({
+      type: 'complete-lab',
+      topicId: 'B8',
+      evidence: makeValidB8Evidence(),
+      at: 1200,
+    });
+    expect(postB8.ok).toBe(true);
+    expect(postB8.xpAdded).toBe(120);
+    expect(postB8.verifiedLegacyUpgrade).toBe(false);
+
+    // Repeating B8 post-reset awards 0 further XP
+    const dupB8 = coldAfterStaleV1.commit({
+      type: 'complete-lab',
+      topicId: 'B8',
+      evidence: makeValidB8Evidence(),
+      at: 1300,
+    });
+    expect(dupB8.xpAdded).toBe(0);
+
+    const coldFinal = new ProgressStoreController(shared);
+    const projFinal = projectToPlayerProgress(coldFinal.getState());
+    expect(projFinal.xp).toBe(120);
+    expect(projFinal.verifiedLabTopicIds).toEqual(['B8']);
+    expect(projFinal.historicalUnverifiedLabIds).toEqual([]);
+    expect(projFinal.completedQuestIds).toEqual([]);
+    expect(projFinal.evidenceByTopic['B8']?.variedFactor).toBe('airflow');
+  });
+
+  it('handles reset after a failed operation and recovers honestly from a failed reset on retry', () => {
+    const storage = new MockStorage();
+    const ctrl = new ProgressStoreController(storage);
+    expect(ctrl.commit({ type: 'complete-lab', topicId: 'B6', at: 100 }).ok).toBe(true);
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(120);
+
+    // Fail a lab write (B3 queued), then restore storage and reset -> pre-reset pending B3 is discarded & reset saves cleanly
+    storage.failWrites = true;
+    const failedB3 = ctrl.commit({ type: 'complete-lab', topicId: 'B3', at: 200 });
+    expect(failedB3.ok).toBe(false);
+    expect(ctrl.getPendingCount()).toBe(1);
+
+    // Attempt reset while storage is STILL failing -> must NOT falsely claim saved, must queue reset & drop old pending B3
+    ctrl.reset(300);
+    expect(ctrl.getSaveStatus().state).toBe('error');
+    expect(ctrl.getSaveStatus().pendingCount).toBe(1);
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(120); // Durable state still reflects disk (B6) until reset persists
+
+    // Repeated retry while still failing stays honest
+    const stillFailing = ctrl.retrySave();
+    expect(stillFailing.ok).toBe(false);
+    expect(stillFailing.saveStatus.state).toBe('error');
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(120);
+
+    // Restore persistence and click Retry Save -> queued reset persists durably, B3 never replays, cold reload is 0 XP
+    storage.failWrites = false;
+    const recovered = ctrl.retrySave();
+    expect(recovered.ok).toBe(true);
+    expect(recovered.saveStatus.state).toBe('saved');
+    expect(recovered.saveStatus.pendingCount).toBe(0);
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(0);
+
+    // Cold reload is cleanly 0 XP after recovered reset
+    const cold = projectToPlayerProgress(new ProgressStoreController(storage).getState());
+    expect(cold.xp).toBe(0);
+    expect(cold.completedLabTopicIds).toEqual([]);
+    expect(cold.completedQuestIds).toEqual([]);
+
+    // Also verify reset immediately AFTER a failed operation once storage recovers:
+    // pre-reset pending lab is discarded cleanly and reset persists with 0 pending items
+    expect(ctrl.commit({ type: 'complete-lab', topicId: 'B6', at: 400 }).ok).toBe(true);
+    storage.failWrites = true;
+    expect(ctrl.commit({ type: 'complete-lab', topicId: 'B3', at: 500 }).ok).toBe(false);
+    expect(ctrl.getPendingCount()).toBe(1);
+    storage.failWrites = false;
+    const healthyReset = ctrl.reset(600);
+    expect(healthyReset.ok).toBe(true);
+    expect(healthyReset.saveStatus.state).toBe('saved');
+    expect(healthyReset.saveStatus.pendingCount).toBe(0);
+    expect(projectToPlayerProgress(ctrl.getState()).xp).toBe(0);
+    const cold2 = projectToPlayerProgress(new ProgressStoreController(storage).getState());
+    expect(cold2.xp).toBe(0);
+    expect(cold2.completedLabTopicIds).toEqual([]);
+    expect(cold2.completedQuestIds).toEqual([]);
+  });
 });
