@@ -20,6 +20,64 @@ export const EVENT_KEY_PREFIX = `${KEY_PREFIX}ev:`;
 export const EVIDENCE_KEY_PREFIX = `${KEY_PREFIX}evidence:`;
 export const PREF_KEY_PREFIX = `${KEY_PREFIX}pref:`;
 export const LEGACY_META_KEY = `${KEY_PREFIX}legacy`;
+export const RESET_META_KEY = `${KEY_PREFIX}reset`;
+
+export interface ResetBoundary {
+  epoch: number;
+  resetAt: number;
+  token: string;
+}
+
+const EMPTY_RESET_BOUNDARY: ResetBoundary = { epoch: 0, resetAt: 0, token: '' };
+let resetTokenSeq = 0;
+
+function makeResetToken(at: number): string {
+  resetTokenSeq += 1;
+  return `${at}-${resetTokenSeq}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeResetBoundary(b?: Partial<ResetBoundary> | null): ResetBoundary {
+  if (
+    b &&
+    typeof b.epoch === 'number' &&
+    Number.isInteger(b.epoch) &&
+    b.epoch >= 0 &&
+    typeof b.resetAt === 'number' &&
+    Number.isFinite(b.resetAt)
+  ) {
+    return {
+      epoch: b.epoch,
+      resetAt: b.resetAt,
+      token: typeof b.token === 'string' ? b.token : '',
+    };
+  }
+  return { ...EMPTY_RESET_BOUNDARY };
+}
+
+function compareResetBoundary(a?: Partial<ResetBoundary> | null, b?: Partial<ResetBoundary> | null): number {
+  const ra = normalizeResetBoundary(a);
+  const rb = normalizeResetBoundary(b);
+  if (ra.epoch !== rb.epoch) return ra.epoch - rb.epoch;
+  if (ra.resetAt !== rb.resetAt) return ra.resetAt - rb.resetAt;
+  if (ra.token === rb.token) return 0;
+  return ra.token > rb.token ? 1 : -1;
+}
+
+export function eventPrefixForEpoch(epoch: number): string {
+  return epoch <= 0 ? EVENT_KEY_PREFIX : `${KEY_PREFIX}e${epoch}:ev:`;
+}
+
+export function evidencePrefixForEpoch(epoch: number): string {
+  return epoch <= 0 ? EVIDENCE_KEY_PREFIX : `${KEY_PREFIX}e${epoch}:evidence:`;
+}
+
+export function eventKeyForEpoch(eventId: string, epoch: number): string {
+  return `${eventPrefixForEpoch(epoch)}${eventId}`;
+}
+
+export function evidenceKeyForEpoch(topicId: string, epoch: number): string {
+  return `${evidencePrefixForEpoch(epoch)}${topicId}`;
+}
 
 // Epoch timestamp reserved for migrated v1 baseline preferences so any explicit v2 preference change wins
 const V1_BASELINE_PREF_TS = 1;
@@ -40,6 +98,7 @@ export interface RewardEvent {
   recordedAt: string;
   source: 'verified' | 'historical-v1';
   evidence?: B8EvidenceRecord;
+  epoch?: number;
 }
 
 export interface PreferenceField<T> {
@@ -49,6 +108,7 @@ export interface PreferenceField<T> {
 
 export interface StoredProgressV2 {
   schemaVersion: 2;
+  resetBoundary?: ResetBoundary;
   events: Record<string, RewardEvent>;
   evidenceByTopic: Record<string, B8EvidenceRecord>;
   prefs: {
@@ -71,7 +131,8 @@ export type ProgressMutation =
   | { type: 'complete-lab'; topicId: string; evidence?: B8EvidenceRecord; at: number }
   | { type: 'master-topic'; topicId: string; at: number }
   | { type: 'forge-synergy'; synergyId: string; xpReward: number; at: number }
-  | { type: 'visit-district'; districtId: DistrictId; awardXp: boolean; at: number };
+  | { type: 'visit-district'; districtId: DistrictId; awardXp: boolean; at: number }
+  | { type: 'reset'; at: number; token?: string };
 
 interface LegacyProgressV1 {
   started?: boolean;
@@ -86,35 +147,39 @@ interface LegacyProgressV1 {
   showExtendedOnly?: boolean;
 }
 
-const CANONICAL_RECORD_KEYS: readonly string[] = (() => {
-  const keys: string[] = [
-    LEGACY_META_KEY,
-    `${PREF_KEY_PREFIX}started`,
-    `${PREF_KEY_PREFIX}soundEnabled`,
-    `${PREF_KEY_PREFIX}activeQuestId`,
-    `${PREF_KEY_PREFIX}showExtendedOnly`,
-    `${EVENT_KEY_PREFIX}legacy-xp:v1`,
-    `${EVIDENCE_KEY_PREFIX}B8`,
-  ];
+const PREF_RECORD_KEYS: readonly string[] = [
+  `${PREF_KEY_PREFIX}started`,
+  `${PREF_KEY_PREFIX}soundEnabled`,
+  `${PREF_KEY_PREFIX}activeQuestId`,
+  `${PREF_KEY_PREFIX}showExtendedOnly`,
+];
+
+function canonicalProgressKeysForEpoch(epoch: number): string[] {
+  const evPrefix = eventPrefixForEpoch(epoch);
+  const evidencePrefix = evidencePrefixForEpoch(epoch);
+  const keys: string[] = [`${evidencePrefix}B8`];
+  if (epoch === 0) {
+    keys.push(LEGACY_META_KEY, `${evPrefix}legacy-xp:v1`);
+  }
   for (const t of ALL_TOPICS) {
-    keys.push(`${EVENT_KEY_PREFIX}lab:${t.id}`);
-    keys.push(`${EVENT_KEY_PREFIX}mastery:${t.id}`);
+    keys.push(`${evPrefix}lab:${t.id}`);
+    keys.push(`${evPrefix}mastery:${t.id}`);
   }
   for (const s of SYNERGY_BRIDGES) {
-    keys.push(`${EVENT_KEY_PREFIX}synergy:${s.id}`);
+    keys.push(`${evPrefix}synergy:${s.id}`);
   }
   for (const q of QUESTS) {
-    keys.push(`${EVENT_KEY_PREFIX}quest:${q.id}`);
+    keys.push(`${evPrefix}quest:${q.id}`);
   }
   for (const d of DISTRICTS) {
     if (d.id !== 'biodome') {
-      keys.push(`${EVENT_KEY_PREFIX}district:${d.id}`);
+      keys.push(`${evPrefix}district:${d.id}`);
     }
   }
   return keys;
-})();
+}
 
-function listPerRecordKeys(storage: StorageLike): string[] {
+function listPerRecordKeys(storage: StorageLike, activeEpoch = 0): string[] {
   // Prefer native key enumeration when supported (browser localStorage: O(saved items))
   if (typeof storage.length === 'number' && typeof storage.key === 'function') {
     const found: string[] = [];
@@ -126,13 +191,15 @@ function listPerRecordKeys(storage: StorageLike): string[] {
     }
     return found;
   }
-  // Minimal 3-method StorageLike fallback: scan finite canonical curriculum key manifest
-  return [...CANONICAL_RECORD_KEYS];
+  // Minimal 3-method StorageLike fallback: scan finite canonical curriculum key manifest for active epoch
+  return [RESET_META_KEY, ...PREF_RECORD_KEYS, ...canonicalProgressKeysForEpoch(activeEpoch)];
 }
 
-export function createEmptyStoredV2(nowMs = 0): StoredProgressV2 {
+export function createEmptyStoredV2(nowMs = 0, resetBoundary?: ResetBoundary): StoredProgressV2 {
+  const boundary = normalizeResetBoundary(resetBoundary);
   return {
     schemaVersion: 2,
+    resetBoundary: boundary,
     events: {},
     evidenceByTopic: {},
     prefs: {
@@ -270,9 +337,25 @@ export function migrateV1ToV2(v1: LegacyProgressV1, nowMs = Date.now()): StoredP
 
 /**
  * Commutative, associative, idempotent CRDT merge of two StoredProgressV2 snapshots.
+ * A strictly newer resetBoundary epoch dominates stale pre-reset snapshots completely.
  */
 export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredProgressV2 {
-  const merged = createEmptyStoredV2(0);
+  const resetA = normalizeResetBoundary(a.resetBoundary);
+  const resetB = normalizeResetBoundary(b.resetBoundary);
+  const cmp = compareResetBoundary(resetA, resetB);
+  if (cmp > 0) {
+    const winner = cloneV2(a);
+    winner.resetBoundary = resetA;
+    return reconcileQuests(winner);
+  }
+  if (cmp < 0) {
+    const winner = cloneV2(b);
+    winner.resetBoundary = resetB;
+    return reconcileQuests(winner);
+  }
+
+  const activeEpoch = resetA.epoch;
+  const merged = createEmptyStoredV2(resetA.resetAt, resetA);
 
   // 1. Merge evidenceByTopic (prefer latest verifiedAt)
   const allEvidenceTopics = new Set([
@@ -292,14 +375,17 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
   // 2. Merge reward events by deterministic idempotency key (never double-counts XP!)
   const allEventIds = new Set([...Object.keys(a.events), ...Object.keys(b.events)]);
   for (const id of allEventIds) {
-    const ea = a.events[id];
-    const eb = b.events[id];
+    const rawA = a.events[id];
+    const rawB = b.events[id];
+    const ea = rawA && (rawA.epoch ?? 0) >= activeEpoch ? rawA : undefined;
+    const eb = rawB && (rawB.epoch ?? 0) >= activeEpoch ? rawB : undefined;
     if (ea && eb) {
       const preferB =
         (eb.source === 'verified' && ea.source !== 'verified') ||
         (eb.source === ea.source && Boolean(eb.evidence) && !ea.evidence) ||
         (eb.source === ea.source && eb.recordedAt >= ea.recordedAt);
       const chosen = preferB ? { ...eb } : { ...ea };
+      chosen.epoch = activeEpoch;
       chosen.evidence = eb.evidence ?? ea.evidence;
       if (chosen.kind === 'lab' && merged.evidenceByTopic[chosen.targetId]) {
         chosen.source = 'verified';
@@ -307,7 +393,7 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
       }
       merged.events[id] = chosen;
     } else if (ea || eb) {
-      const only = { ...(ea ?? eb)! };
+      const only = { ...(ea ?? eb)!, epoch: activeEpoch };
       if (only.kind === 'lab' && merged.evidenceByTopic[only.targetId]) {
         only.source = 'verified';
         only.evidence = merged.evidenceByTopic[only.targetId];
@@ -327,6 +413,7 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
       recordedAt: ev?.recordedAt ?? merged.evidenceByTopic['B8'].verifiedAt,
       source: 'verified',
       evidence: merged.evidenceByTopic['B8'],
+      epoch: activeEpoch,
     };
   }
 
@@ -350,8 +437,8 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
     showExtendedOnly: pickPref(a.prefs.showExtendedOnly, b.prefs.showExtendedOnly),
   };
 
-  // 4. Preserve legacy metadata while clearing any topic that now has verified evidence
-  if (a.legacyMetadata || b.legacyMetadata) {
+  // 4. Preserve legacy metadata ONLY before any intentional reset (epoch 0)
+  if (activeEpoch === 0 && (a.legacyMetadata || b.legacyMetadata)) {
     const unverifiedSet = new Set([
       ...(a.legacyMetadata?.legacyUnverifiedLabIds ?? []),
       ...(b.legacyMetadata?.legacyUnverifiedLabIds ?? []),
@@ -389,6 +476,7 @@ export function mergeStoredV2(a: StoredProgressV2, b: StoredProgressV2): StoredP
  */
 export function reconcileQuests(input: StoredProgressV2): StoredProgressV2 {
   const state = cloneV2(input);
+  const activeEpoch = normalizeResetBoundary(state.resetBoundary).epoch;
   const nowIso = new Date().toISOString();
 
   for (const quest of QUESTS) {
@@ -410,6 +498,7 @@ export function reconcileQuests(input: StoredProgressV2): StoredProgressV2 {
         xp: quest.xpReward,
         recordedAt: nowIso,
         source: 'verified',
+        epoch: activeEpoch,
       };
     }
   }
@@ -432,7 +521,33 @@ export function applyMutation(
   current: StoredProgressV2,
   mutation: ProgressMutation
 ): MutationApplyResult {
+  const currentBoundary = normalizeResetBoundary(current.resetBoundary);
+  if (mutation.type === 'reset') {
+    const nextResetAt = Math.max(
+      mutation.at,
+      currentBoundary.epoch > 0 ? currentBoundary.resetAt + 1 : 0
+    );
+    const nextBoundary: ResetBoundary = {
+      epoch: currentBoundary.epoch + 1,
+      resetAt: nextResetAt,
+      token: mutation.token ?? makeResetToken(nextResetAt),
+    };
+    const fresh = createEmptyStoredV2(nextResetAt, nextBoundary);
+    fresh.prefs.started = { value: true, updatedAt: nextResetAt };
+    return {
+      nextState: fresh,
+      addedEventIds: [],
+      updatedEventIds: [],
+      updatedEvidenceTopicIds: [],
+      updatedPrefs: ['started'],
+      xpAdded: 0,
+      verifiedLegacyUpgrade: false,
+    };
+  }
+
   const next = cloneV2(current);
+  next.resetBoundary = currentBoundary;
+  const activeEpoch = currentBoundary.epoch;
   const nowIso = new Date(mutation.at).toISOString();
   const prevXp = computeTotalXp(current);
   const prevEventIds = new Set(Object.keys(current.events));
@@ -497,6 +612,7 @@ export function applyMutation(
           recordedAt: nowIso,
           source: 'verified',
           evidence: topicId === 'B8' ? evidence : undefined,
+          epoch: activeEpoch,
         };
         updatedEventIds.add(eventId);
       } else if (existing.source === 'historical-v1' && topicId === 'B8' && evidence) {
@@ -506,6 +622,7 @@ export function applyMutation(
           source: 'verified',
           evidence,
           recordedAt: nowIso,
+          epoch: activeEpoch,
         };
         if (next.legacyMetadata) {
           next.legacyMetadata.legacyUnverifiedLabIds =
@@ -517,6 +634,7 @@ export function applyMutation(
         next.events[eventId] = {
           ...existing,
           evidence,
+          epoch: activeEpoch,
         };
         updatedEventIds.add(eventId);
       }
@@ -533,6 +651,7 @@ export function applyMutation(
           xp: 100,
           recordedAt: nowIso,
           source: 'verified',
+          epoch: activeEpoch,
         };
         updatedEventIds.add(eventId);
       }
@@ -550,6 +669,7 @@ export function applyMutation(
           xp: canonicalXp,
           recordedAt: nowIso,
           source: 'verified',
+          epoch: activeEpoch,
         };
         updatedEventIds.add(eventId);
       }
@@ -567,6 +687,7 @@ export function applyMutation(
             xp: 30,
             recordedAt: nowIso,
             source: 'verified',
+            epoch: activeEpoch,
           };
           updatedEventIds.add(eventId);
         }
@@ -672,36 +793,63 @@ export function projectToPlayerProgress(state: StoredProgressV2): PlayerProgress
   };
 }
 
-function readPerRecordLayer(storage: StorageLike): StoredProgressV2 {
-  const layer = createEmptyStoredV2(0);
-  const keys = listPerRecordKeys(storage);
+function readResetBoundary(storage: StorageLike | null): ResetBoundary {
+  if (!storage) return { ...EMPTY_RESET_BOUNDARY };
+  try {
+    const raw = storage.getItem(RESET_META_KEY);
+    if (!raw) return { ...EMPTY_RESET_BOUNDARY };
+    return normalizeResetBoundary(JSON.parse(raw) as Partial<ResetBoundary>);
+  } catch {
+    return { ...EMPTY_RESET_BOUNDARY };
+  }
+}
+
+function stripEvidenceEpoch(rec: B8EvidenceRecord & { epoch?: number }): B8EvidenceRecord {
+  const { epoch: _epoch, ...clean } = rec;
+  void _epoch;
+  return clean;
+}
+
+function readPerRecordLayer(
+  storage: StorageLike,
+  resetBoundary: ResetBoundary
+): StoredProgressV2 {
+  const activeEpoch = resetBoundary.epoch;
+  const layer = createEmptyStoredV2(resetBoundary.resetAt, resetBoundary);
+  const evPrefix = eventPrefixForEpoch(activeEpoch);
+  const evidencePrefix = evidencePrefixForEpoch(activeEpoch);
+  const keys = listPerRecordKeys(storage, activeEpoch);
 
   for (const key of keys) {
+    if (key === RESET_META_KEY) continue;
     const raw = storage.getItem(key);
     if (!raw) continue;
     try {
       const parsed = JSON.parse(raw);
-      if (key.startsWith(EVENT_KEY_PREFIX)) {
+      if (key.startsWith(evPrefix)) {
         const ev = parsed as RewardEvent;
-        if (ev && typeof ev.id === 'string' && typeof ev.xp === 'number') {
-          layer.events[ev.id] = ev;
+        const evEpoch = typeof ev?.epoch === 'number' ? ev.epoch : 0;
+        if (ev && typeof ev.id === 'string' && typeof ev.xp === 'number' && evEpoch === activeEpoch) {
+          layer.events[ev.id] = { ...ev, epoch: activeEpoch };
         }
-      } else if (key.startsWith(EVIDENCE_KEY_PREFIX)) {
-        const topicId = key.slice(EVIDENCE_KEY_PREFIX.length);
-        const rec = parsed as B8EvidenceRecord;
-        if (topicId === 'B8' && isValidB8Evidence(rec)) {
-          layer.evidenceByTopic[topicId] = rec;
+      } else if (key.startsWith(evidencePrefix)) {
+        const topicId = key.slice(evidencePrefix.length);
+        const rec = parsed as B8EvidenceRecord & { epoch?: number };
+        const recEpoch = typeof rec?.epoch === 'number' ? rec.epoch : 0;
+        if (topicId === 'B8' && recEpoch === activeEpoch && isValidB8Evidence(rec)) {
+          layer.evidenceByTopic[topicId] = stripEvidenceEpoch(rec);
         }
       } else if (key.startsWith(PREF_KEY_PREFIX)) {
         const prefKey = key.slice(PREF_KEY_PREFIX.length) as keyof StoredProgressV2['prefs'];
         if (
           parsed &&
           typeof parsed.updatedAt === 'number' &&
+          parsed.updatedAt >= resetBoundary.resetAt &&
           prefKey in layer.prefs
         ) {
           (layer.prefs as Record<string, PreferenceField<unknown>>)[prefKey] = parsed;
         }
-      } else if (key === LEGACY_META_KEY && parsed && typeof parsed === 'object') {
+      } else if (activeEpoch === 0 && key === LEGACY_META_KEY && parsed && typeof parsed === 'object') {
         layer.legacyMetadata = parsed;
       }
     } catch {
@@ -713,9 +861,9 @@ function readPerRecordLayer(storage: StorageLike): StoredProgressV2 {
 
 /**
  * Cold-read durable state by CRDT-merging:
- * 1) Any legacy v1 profile (if still present/open),
- * 2) Any Round-1 monolithic v2 blob (backwards compatible, never overwritten by new commits),
- * 3) All disjoint per-key v2 event, evidence, and preference records.
+ * 0) Durable reset boundary (`solara-isle:v2:reset`) — establishes the active epoch;
+ * 1) Before any intentional reset (epoch 0): any legacy v1 profile and Round-1 monolithic v2 blob;
+ * 2) Disjoint per-key v2 event, evidence, and preference records for the active epoch.
  */
 export function readStoredV2FromStorage(storage: StorageLike | null): {
   state: StoredProgressV2;
@@ -730,33 +878,46 @@ export function readStoredV2FromStorage(storage: StorageLike | null): {
     };
   }
   try {
-    let acc = createEmptyStoredV2(0);
+    const rawReset = storage.getItem(RESET_META_KEY);
+    let resetBoundary: ResetBoundary = { ...EMPTY_RESET_BOUNDARY };
+    if (rawReset) {
+      try {
+        resetBoundary = normalizeResetBoundary(JSON.parse(rawReset) as Partial<ResetBoundary>);
+      } catch {
+        resetBoundary = { ...EMPTY_RESET_BOUNDARY };
+      }
+    }
+
+    let acc = createEmptyStoredV2(resetBoundary.resetAt, resetBoundary);
     let migratedFromV1 = false;
 
-    const rawV1 = storage.getItem(STORAGE_KEY_V1);
-    if (rawV1) {
-      try {
-        const parsedV1 = JSON.parse(rawV1) as LegacyProgressV1;
-        acc = mergeStoredV2(acc, migrateV1ToV2(parsedV1));
-        migratedFromV1 = true;
-      } catch {
-        // Ignore malformed legacy v1 blob
-      }
-    }
-
-    const rawV2Blob = storage.getItem(STORAGE_KEY_V2);
-    if (rawV2Blob) {
-      try {
-        const parsedV2 = JSON.parse(rawV2Blob) as StoredProgressV2;
-        if (parsedV2 && parsedV2.schemaVersion === 2 && parsedV2.events && parsedV2.prefs) {
-          acc = mergeStoredV2(acc, parsedV2);
+    // Legacy v1 and Round-1 monolithic v2 blobs are ONLY readable before any confirmed reset (epoch 0)
+    if (resetBoundary.epoch === 0) {
+      const rawV1 = storage.getItem(STORAGE_KEY_V1);
+      if (rawV1) {
+        try {
+          const parsedV1 = JSON.parse(rawV1) as LegacyProgressV1;
+          acc = mergeStoredV2(acc, migrateV1ToV2(parsedV1));
+          migratedFromV1 = true;
+        } catch {
+          // Ignore malformed legacy v1 blob
         }
-      } catch {
-        // Ignore malformed legacy v2 blob
+      }
+
+      const rawV2Blob = storage.getItem(STORAGE_KEY_V2);
+      if (rawV2Blob) {
+        try {
+          const parsedV2 = JSON.parse(rawV2Blob) as StoredProgressV2;
+          if (parsedV2 && parsedV2.schemaVersion === 2 && parsedV2.events && parsedV2.prefs) {
+            acc = mergeStoredV2(acc, parsedV2);
+          }
+        } catch {
+          // Ignore malformed legacy v2 blob
+        }
       }
     }
 
-    const perRecord = readPerRecordLayer(storage);
+    const perRecord = readPerRecordLayer(storage, resetBoundary);
     acc = mergeStoredV2(acc, perRecord);
 
     return { state: acc, migratedFromV1, readError: null };
@@ -780,19 +941,24 @@ export interface CommitOutcome {
   rejectedReason?: string;
 }
 
+interface QueuedMutation {
+  mutation: ProgressMutation;
+  queuedEpoch: number;
+}
+
 /**
  * Durable multi-tab ProgressStoreController:
- * - Persists each reward event, evidence record, and preference under its own disjoint key
- *   (eliminating cross-tab monolithic read-modify-write clobbering even under overlapping commits
- *   at identical timestamps).
+ * - Persists each reward event, evidence record, and preference under disjoint epoch-scoped keys
+ *   (eliminating cross-tab monolithic read-modify-write clobbering and preventing stale tabs,
+ *   preference writes, legacy v1 snapshots, or late pending retries from crossing a reset boundary).
  * - Reward acknowledgment and getState() strictly reflect DURABLE persisted state.
- * - Failed storage writes remain queued in pendingMutations with an explicit retry status until
+ * - Failed storage writes (including failed resets) remain queued with an explicit retry status until
  *   storage succeeds.
  */
 export class ProgressStoreController {
   private storage: StorageLike | null;
   private persistedState: StoredProgressV2;
-  private pendingMutations: ProgressMutation[] = [];
+  private pendingMutations: QueuedMutation[] = [];
   private saveStatus: SaveStatus;
 
   constructor(storage: StorageLike | null) {
@@ -829,14 +995,26 @@ export class ProgressStoreController {
     return this.pendingMutations.length;
   }
 
+  private hasPendingReset(): boolean {
+    return this.pendingMutations.some((q) => q.mutation.type === 'reset');
+  }
+
+  private pruneStalePendingForEpoch(activeEpoch: number): number {
+    const before = this.pendingMutations.length;
+    this.pendingMutations = this.pendingMutations.filter(
+      (q) => q.mutation.type === 'reset' || q.queuedEpoch >= activeEpoch
+    );
+    return before - this.pendingMutations.length;
+  }
+
   private computePendingPreview(): { pendingXp: number; pendingTopicIds: string[] } {
     let preview = cloneV2(this.persistedState);
     const topicIds = new Set<string>();
-    for (const m of this.pendingMutations) {
-      if (m.type === 'complete-lab') {
-        topicIds.add(m.topicId);
+    for (const item of this.pendingMutations) {
+      if (item.mutation.type === 'complete-lab') {
+        topicIds.add(item.mutation.topicId);
       }
-      preview = applyMutation(preview, m).nextState;
+      preview = applyMutation(preview, item.mutation).nextState;
     }
     const pendingXp = Math.max(0, computeTotalXp(preview) - computeTotalXp(this.persistedState));
     return { pendingXp, pendingTopicIds: Array.from(topicIds) };
@@ -846,15 +1024,49 @@ export class ProgressStoreController {
     const loaded = readStoredV2FromStorage(this.storage);
     if (!loaded.readError) {
       this.persistedState = mergeStoredV2(this.persistedState, loaded.state);
+      const activeEpoch = normalizeResetBoundary(this.persistedState.resetBoundary).epoch;
+      const pruned = this.pruneStalePendingForEpoch(activeEpoch);
+      if (pruned > 0) {
+        if (this.pendingMutations.length === 0) {
+          this.saveStatus = {
+            state: 'saved',
+            pendingCount: 0,
+            pendingXp: 0,
+            pendingTopicIds: [],
+            message: null,
+            lastSavedAt: this.saveStatus.lastSavedAt,
+          };
+        } else {
+          const { pendingXp, pendingTopicIds } = this.computePendingPreview();
+          this.saveStatus = {
+            ...this.saveStatus,
+            pendingCount: this.pendingMutations.length,
+            pendingXp,
+            pendingTopicIds,
+          };
+        }
+      }
     }
     return this.getState();
   }
 
   public commit(mutation: ProgressMutation): CommitOutcome {
+    if (mutation.type === 'reset') {
+      return this.reset(mutation.at);
+    }
+
+    // If disk advanced to a newer reset boundary (another tab confirmed a reset), sync before accepting a new user action
+    if (this.storage && !this.hasPendingReset()) {
+      const diskReset = readResetBoundary(this.storage);
+      if (compareResetBoundary(diskReset, this.persistedState.resetBoundary) > 0) {
+        this.syncFromStorage();
+      }
+    }
+
     // Validate against effective state (durable + already queued) before queuing
     let effective = cloneV2(this.persistedState);
-    for (const m of this.pendingMutations) {
-      effective = applyMutation(effective, m).nextState;
+    for (const item of this.pendingMutations) {
+      effective = applyMutation(effective, item.mutation).nextState;
     }
     const check = applyMutation(effective, mutation);
     if (check.rejectedReason) {
@@ -870,7 +1082,8 @@ export class ProgressStoreController {
       };
     }
 
-    this.pendingMutations.push(mutation);
+    const queuedEpoch = normalizeResetBoundary(effective.resetBoundary).epoch;
+    this.pendingMutations.push({ mutation, queuedEpoch });
     return this.flushPending();
   }
 
@@ -883,19 +1096,27 @@ export class ProgressStoreController {
       throw new Error('Browser storage is unavailable');
     }
 
+    const activeEpoch = normalizeResetBoundary(res.nextState.resetBoundary).epoch;
+
     // 1. Write evidence keys FIRST so verified lab events never exist without their evidence on disk
     for (const tid of res.updatedEvidenceTopicIds) {
       const rec = res.nextState.evidenceByTopic[tid];
       if (rec) {
-        this.storage.setItem(`${EVIDENCE_KEY_PREFIX}${tid}`, JSON.stringify(rec));
+        this.storage.setItem(
+          evidenceKeyForEpoch(tid, activeEpoch),
+          JSON.stringify({ ...rec, epoch: activeEpoch })
+        );
       }
     }
 
-    // 2. Write each touched reward event under its own disjoint key
+    // 2. Write each touched reward event under its own disjoint epoch-scoped key
     for (const evId of res.updatedEventIds) {
       const ev = res.nextState.events[evId];
       if (ev) {
-        this.storage.setItem(`${EVENT_KEY_PREFIX}${evId}`, JSON.stringify(ev));
+        this.storage.setItem(
+          eventKeyForEpoch(evId, activeEpoch),
+          JSON.stringify({ ...ev, epoch: activeEpoch })
+        );
       }
     }
 
@@ -906,6 +1127,44 @@ export class ProgressStoreController {
     }
   }
 
+  private writeResetRecords(prevMaxEpoch: number, nextState: StoredProgressV2): void {
+    if (!this.storage) {
+      throw new Error('Browser storage is unavailable');
+    }
+
+    const boundary = normalizeResetBoundary(nextState.resetBoundary);
+
+    // 1. Persist the durable reset boundary FIRST — if storage fails here, existing data stays untouched
+    //    and once written, older epochs / legacy v1 / monolithic v2 are permanently ignored on cold reads.
+    this.storage.setItem(RESET_META_KEY, JSON.stringify(boundary));
+
+    // 2. Clear legacy blobs, preferences, and prior-epoch event/evidence keys (preserving RESET_META_KEY)
+    this.storage.removeItem(STORAGE_KEY_V1);
+    this.storage.removeItem(STORAGE_KEY_V2);
+    this.storage.removeItem(LEGACY_META_KEY);
+
+    if (typeof this.storage.length === 'number' && typeof this.storage.key === 'function') {
+      const keysToClear = listPerRecordKeys(this.storage, prevMaxEpoch);
+      for (const k of keysToClear) {
+        if (k !== RESET_META_KEY) {
+          this.storage.removeItem(k);
+        }
+      }
+    } else {
+      for (const k of PREF_RECORD_KEYS) {
+        this.storage.removeItem(k);
+      }
+      for (let ep = 0; ep <= prevMaxEpoch; ep++) {
+        for (const k of canonicalProgressKeysForEpoch(ep)) {
+          this.storage.removeItem(k);
+        }
+      }
+    }
+
+    // 3. Record started=true at the reset boundary timestamp so fresh sessions stay on the island
+    this.storage.setItem(`${PREF_KEY_PREFIX}started`, JSON.stringify(nextState.prefs.started));
+  }
+
   private flushPending(): CommitOutcome {
     const loadedBefore = readStoredV2FromStorage(this.storage);
     let working = loadedBefore.readError
@@ -913,27 +1172,54 @@ export class ProgressStoreController {
       : mergeStoredV2(this.persistedState, loadedBefore.state);
 
     let flushedCount = 0;
+    let droppedStaleCount = 0;
     let totalDurableXpAdded = 0;
     const allAddedEventIds: string[] = [];
     let anyLegacyUpgrade = false;
+    let hadScoringFlush = false;
+    let hadResetFlush = false;
 
     while (this.pendingMutations.length > 0) {
-      const mut = this.pendingMutations[0];
-      const applied = applyMutation(working, mut);
+      const item = this.pendingMutations[0];
+      const currentEpoch = normalizeResetBoundary(working.resetBoundary).epoch;
+
+      // Discard pre-reset queued mutations that were created before a durable reset boundary
+      if (item.mutation.type !== 'reset' && item.queuedEpoch < currentEpoch) {
+        this.pendingMutations.shift();
+        droppedStaleCount++;
+        continue;
+      }
+
+      const applied = applyMutation(working, item.mutation);
 
       try {
-        // Persist ONLY this mutation's disjoint per-record keys!
-        this.writeDeltaRecords(applied);
+        if (item.mutation.type === 'reset') {
+          this.writeResetRecords(currentEpoch, applied.nextState);
+          hadResetFlush = true;
+        } else {
+          // Persist ONLY this mutation's disjoint epoch-scoped per-record keys!
+          this.writeDeltaRecords(applied);
+          if (item.mutation.type === 'complete-lab' || item.mutation.type === 'master-topic') {
+            hadScoringFlush = true;
+          }
+        }
       } catch (err) {
         const reason = err instanceof Error ? err.message : 'Storage write failed';
+        // Keep durable state honest with whatever disk already had (e.g., if another tab reset before this failed retry)
+        if (!loadedBefore.readError) {
+          this.persistedState = cloneV2(working);
+        }
         const { pendingXp, pendingTopicIds } = this.computePendingPreview();
         const remaining = this.pendingMutations.length;
+        const resetPending = item.mutation.type === 'reset';
         this.saveStatus = {
           state: 'error',
           pendingCount: remaining,
           pendingXp,
           pendingTopicIds,
-          message: `Could not save ${remaining} pending progress update${remaining === 1 ? '' : 's'}${pendingXp > 0 ? ` (${pendingXp} XP unsaved)` : ''} (${reason}). Restore storage access and click Retry Save.`,
+          message: resetPending
+            ? `Could not reset browser storage (${reason}). Restore storage access and click Retry Save.`
+            : `Could not save ${remaining} pending progress update${remaining === 1 ? '' : 's'}${pendingXp > 0 ? ` (${pendingXp} XP unsaved)` : ''} (${reason}). Restore storage access and click Retry Save.`,
           lastSavedAt: this.saveStatus.lastSavedAt,
         };
         return {
@@ -957,22 +1243,35 @@ export class ProgressStoreController {
       this.persistedState = cloneV2(working);
     }
 
-    // Post-write read-merge so our in-memory durable state also incorporates any concurrently written sibling keys
+    if (droppedStaleCount > 0 && flushedCount === 0) {
+      this.persistedState = cloneV2(working);
+    }
+
+    // Post-write read-merge so our in-memory durable state incorporates concurrently written sibling keys
     if (this.storage && flushedCount > 0) {
       const postRead = readStoredV2FromStorage(this.storage);
       if (!postRead.readError) {
         const prevEventIds = new Set(Object.keys(postRead.state.events));
         const mergedAfter = mergeStoredV2(this.persistedState, postRead.state);
-        // If concurrent distinct completions combined to unlock a quest, persist that quest event too!
-        const newlyUnlockedQuests = Object.keys(mergedAfter.events).filter(
-          (id) => id.startsWith('quest:') && !prevEventIds.has(id)
-        );
-        for (const qid of newlyUnlockedQuests) {
-          try {
-            this.storage.setItem(`${EVENT_KEY_PREFIX}${qid}`, JSON.stringify(mergedAfter.events[qid]));
-            allAddedEventIds.push(qid);
-          } catch {
-            // Reconciled deterministically on cold read anyway
+        const mergedEpoch = normalizeResetBoundary(mergedAfter.resetBoundary).epoch;
+        const postReadEpoch = normalizeResetBoundary(postRead.state.resetBoundary).epoch;
+
+        // ONLY persist newly combined quest completions when this flush actually wrote a scoring mutation
+        // in the SAME epoch — preference writes or resets must NEVER write quest events!
+        if (hadScoringFlush && !hadResetFlush && mergedEpoch === postReadEpoch) {
+          const newlyUnlockedQuests = Object.keys(mergedAfter.events).filter(
+            (id) => id.startsWith('quest:') && !prevEventIds.has(id)
+          );
+          for (const qid of newlyUnlockedQuests) {
+            try {
+              this.storage.setItem(
+                eventKeyForEpoch(qid, mergedEpoch),
+                JSON.stringify({ ...mergedAfter.events[qid], epoch: mergedEpoch })
+              );
+              allAddedEventIds.push(qid);
+            } catch {
+              // Reconciled deterministically on cold read anyway
+            }
           }
         }
         this.persistedState = mergedAfter;
@@ -999,47 +1298,14 @@ export class ProgressStoreController {
     };
   }
 
-  public reset(): StoredProgressV2 {
-    this.pendingMutations = [];
-    const now = Date.now();
-    const fresh = createEmptyStoredV2(0);
-    fresh.prefs.started = { value: true, updatedAt: now };
-
-    if (this.storage) {
-      try {
-        this.storage.removeItem(STORAGE_KEY_V1);
-        this.storage.removeItem(STORAGE_KEY_V2);
-        const existingKeys = listPerRecordKeys(this.storage);
-        for (const k of existingKeys) {
-          this.storage.removeItem(k);
-        }
-        this.storage.setItem(
-          `${PREF_KEY_PREFIX}started`,
-          JSON.stringify(fresh.prefs.started)
-        );
-        this.persistedState = fresh;
-        this.saveStatus = {
-          state: 'saved',
-          pendingCount: 0,
-          pendingXp: 0,
-          pendingTopicIds: [],
-          message: null,
-          lastSavedAt: new Date(now).toISOString(),
-        };
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : 'Storage reset failed';
-        this.saveStatus = {
-          state: 'error',
-          pendingCount: 1,
-          pendingXp: 0,
-          pendingTopicIds: [],
-          message: `Could not clear browser storage (${reason}). Click Retry Save after restoring storage.`,
-          lastSavedAt: this.saveStatus.lastSavedAt,
-        };
-      }
-    } else {
-      this.persistedState = fresh;
-    }
-    return this.getState();
+  public reset(at = Date.now()): CommitOutcome {
+    // Discard any unpersisted pre-reset pending writes so they can never replay after an intentional reset
+    this.pendingMutations = [
+      {
+        mutation: { type: 'reset', at, token: makeResetToken(at) },
+        queuedEpoch: normalizeResetBoundary(this.persistedState.resetBoundary).epoch,
+      },
+    ];
+    return this.flushPending();
   }
 }

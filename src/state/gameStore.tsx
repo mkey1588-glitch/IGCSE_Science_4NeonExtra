@@ -418,12 +418,21 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [progress.soundEnabled]);
 
   const resetProgress = useCallback(() => {
-    const fresh = controllerRef.current!.reset();
+    const res = controllerRef.current!.reset();
     setSessionStarted(true);
-    setStoredV2(fresh);
-    setSaveStatus(controllerRef.current!.getSaveStatus());
-    setLastSaveAnnouncement('Progress reset.');
-    pushToast('Progress Reset', 'Starting a fresh Solara Isle Odyssey.', 'amber');
+    setStoredV2(res.state);
+    setSaveStatus(res.saveStatus);
+    if (res.ok) {
+      setLastSaveAnnouncement('Progress reset and saved.');
+      pushToast('Progress Reset', 'Starting a fresh Solara Isle Odyssey.', 'amber');
+    } else {
+      soundEngine.playError();
+      const msg =
+        res.saveStatus.message ??
+        'Could not reset browser storage. Restore storage access and click Retry Save.';
+      setLastSaveAnnouncement(msg);
+      pushToast('Reset Pending', 'Storage unavailable — click Retry Save to complete reset.', 'amber');
+    }
   }, [pushToast]);
 
   const getTopicStatus = useCallback(
